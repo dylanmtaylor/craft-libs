@@ -32,11 +32,11 @@ fn recent_file(name: &str, folder: &str, days: i64) -> RecentFile {
 /// Five files; the source fails to load "Broken.fig" and has no picture for "Notes.fig".
 fn picture_files() -> Vec<RecentFile> {
     vec![
-        recent_file("Poster 2.fig", "/home/ana/Work", 0),
-        recent_file("Poster 10.fig", "/home/ana/Work", 2),
-        recent_file("Brochure.fig", "/home/ana/Print", 5),
-        recent_file("Broken.fig", "/home/ana/Print", 9),
-        recent_file("Notes.fig", "/home/ana/Notes", 30),
+        recent_file("Poster 2.fig", "/path/to/local/Work", 0),
+        recent_file("Poster 10.fig", "/path/to/local/Work", 2),
+        recent_file("Brochure.fig", "/path/to/local/Print", 5),
+        recent_file("Broken.fig", "/path/to/local/Print", 9),
+        recent_file("Notes.fig", "/path/to/local/Notes", 30),
     ]
 }
 
@@ -46,16 +46,16 @@ fn picture_templates() -> Vec<Template> {
 
 /// The source of the picture stories: pictures for every key but the failing and the blank one.
 fn picture_source() -> FakeThumbSource<ThumbKey> {
-    let print = PathBuf::from("/home/ana/Print");
+    let print = PathBuf::from("/path/to/local/Print");
     FakeThumbSource::new()
         .failing([ThumbKey::Recent(print.join("Broken.fig"))])
-        .blank([ThumbKey::Recent(PathBuf::from("/home/ana/Notes").join("Notes.fig")), ThumbKey::Template("hd".to_owned())])
+        .blank([ThumbKey::Recent(PathBuf::from("/path/to/local/Notes").join("Notes.fig")), ThumbKey::Template("hd".to_owned())])
 }
 
 /// Six files and three templates, none with a picture: every tile shows the placeholder.
 fn plain_files() -> Vec<RecentFile> {
     let file =
-        |name: &str, age: i64| RecentFile::new(PathBuf::from("/home/user/Pictures").join(name), name).opened(NOW - age).created(NOW - age - DAY);
+        |name: &str, age: i64| RecentFile::new(PathBuf::from("/path/to/local/Pictures").join(name), name).opened(NOW - age).created(NOW - age - DAY);
     vec![
         file("Harbour.psd", 30),
         file("Poster draft.psd", 2 * HOUR),
@@ -148,13 +148,13 @@ fn screen(
 
 #[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
 fn start_screen(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
-    let pinned = [pinned_folder("/home/user/Pictures"), pinned_folder("/home/user/Projects")];
+    let pinned = [pinned_folder("/path/to/local/Pictures"), pinned_folder("/path/to/local/Projects")];
     screen(ui, data, Choice::default(), &plain_files(), &pinned, &plain_templates(), Extras::default())
 }
 
 #[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
 fn start_screen_with_app_section(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
-    let pinned = [pinned_folder("/home/user/Pictures")];
+    let pinned = [pinned_folder("/path/to/local/Pictures")];
     let mut buttons = |ui: &mut Ui| {
         let _ = Button::new(Label::from("Browse Tutorials".to_owned())).id_salt("tutorials").show(ui);
         let _ = Button::new(Label::from("What's New".to_owned())).id_salt("whats-new").show(ui);
@@ -166,7 +166,7 @@ fn start_screen_with_app_section(ui: &mut Ui, data: &mut StoryData) -> StoryOutp
 
 #[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
 fn start_screen_with_pictures(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
-    let pinned = [pinned_folder("/home/ana/Work"), pinned_folder("/home/ana/Print")];
+    let pinned = [pinned_folder("/path/to/local/Work"), pinned_folder("/path/to/local/Print")];
     let source = picture_source();
     screen(ui, data, Choice::default(), &picture_files(), &pinned, &picture_templates(), Extras { source: Some(&source), ..Extras::default() })
 }
@@ -196,6 +196,54 @@ fn start_screen_greeting(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
         .more_templates("More templates")
         .show(ui)
         .into()
+}
+
+/// Templates that stand for page sizes: their cards show the pages.
+fn page_templates() -> Vec<Template> {
+    vec![
+        Template::new("letter", "Letter", "612 × 792 pt").page(612.0, 792.0),
+        Template::new("web", "Web 1920×1080", "1920 × 1080 px").page(1920.0, 1080.0),
+        Template::new("phone", "Phone 390×844", "390 × 844 px").page(390.0, 844.0),
+        Template::new("square", "Square 1080×1080", "1080 × 1080 px").page(1080.0, 1080.0),
+    ]
+}
+
+/// The links of the Column stories: a call to action and two plain links.
+fn column_links() -> [StartLink; 3] {
+    [
+        StartLink::url("Join the community", Some(IconId::new("note")), "https://example.com/chat").primary(),
+        StartLink::url("Website", Some(IconId::new("globe")), "https://example.com"),
+        StartLink::url("Source code", Some(IconId::new("open")), "https://example.com/source"),
+    ]
+}
+
+/// The Column page of `files`: title and subtitle, New and Open, the recent rows, the page templates and the links.
+fn column_screen(ui: &mut Ui, files: &[RecentFile]) -> StoryOutput {
+    let (templates, links) = (page_templates(), column_links());
+    let (mut view, mut sort) = (RecentView::default(), RecentSort::default());
+    StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), files)
+        .max_recent(6)
+        .templates(&templates)
+        .templates_title("Start a new file")
+        .links(&links)
+        .layout(StartLayout::Column)
+        .title("Welcome")
+        .subtitle("Make something today.")
+        .links_title("Community")
+        .show(ui)
+        .into()
+}
+
+/// One centred column, with recent files.
+#[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
+fn start_screen_column(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
+    column_screen(ui, &plain_files())
+}
+
+/// One centred column with no recent files: no Recent section.
+#[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
+fn start_screen_column_without_files(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
+    column_screen(ui, &[])
 }
 
 #[story(RecentList<'static>, covers = [], drive = Drive::Never)]
@@ -255,13 +303,13 @@ fn start_screen_with_recent_notes(ui: &mut Ui, data: &mut StoryData) -> StoryOut
 #[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
 fn start_screen_with_pinned_listing(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
     let pinned = [
-        listed_folder("/home/ana/Invoices", 5, 5),
-        listed_folder("/home/ana/Archive", 6, 6).folded(true),
-        pinned_folder("/home/ana/Inbox").listing(FolderListing::Pending),
+        listed_folder("/path/to/local/Invoices", 5, 5),
+        listed_folder("/path/to/local/Archive", 6, 6).folded(true),
+        pinned_folder("/path/to/local/Inbox").listing(FolderListing::Pending),
         pinned_folder("/mnt/share/Scans").listing(FolderListing::Unavailable),
-        pinned_folder("/home/ana/Empty").listing(FolderListing::Listed { files: Vec::new(), total: 0 }),
-        listed_folder("/home/ana/Statements", 12, 40),
-        listed_folder("/home/ana/Receipts", 10, 10).expanded(true),
+        pinned_folder("/path/to/local/Empty").listing(FolderListing::Listed { files: Vec::new(), total: 0 }),
+        listed_folder("/path/to/local/Statements", 12, 40),
+        listed_folder("/path/to/local/Receipts", 10, 10).expanded(true),
     ];
     screen(ui, data, Choice::default(), &plain_files(), &pinned, &[], Extras::default())
 }
