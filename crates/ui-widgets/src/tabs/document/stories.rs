@@ -38,8 +38,8 @@ fn document_tabs_with_tooltips(ui: &mut Ui, data: &mut StoryData) -> StoryOutput
     const LONG: &str = "Quarterly report for the board of directors, final revision with every appendix, the audit letter, the \
                         budget tables and the minutes of each meeting held this year.pdf";
     let tabs = [
-        DocumentTab::new(0, LONG).tooltip(format!("/home/u/Documents/Reports/{LONG}")),
-        DocumentTab::new(1, "Memo.pdf").tooltip("/home/u/Documents/Memo.pdf"),
+        DocumentTab::new(0, LONG).tooltip(format!("/path/to/local/Documents/Reports/{LONG}")),
+        DocumentTab::new(1, "Memo.pdf").tooltip("/path/to/local/Documents/Memo.pdf"),
     ];
     let shown = *data.value("shown", 0_usize);
     let out = DocumentTabs::new("Documents", &tabs).selected(shown).show(ui);
@@ -76,6 +76,20 @@ fn document_tabs_with_name_part(ui: &mut Ui, data: &mut StoryData) -> StoryOutpu
     ];
     let shown = *data.value("shown", 0_usize);
     DocumentTabs::new("Documents", &tabs).selected(shown).show(ui).response.into()
+}
+
+/// A keyed strip, `docs`: the keyed tabs are `docs.tab.<id>` with their close buttons `docs.tab.<id>.close` and
+/// their overflow entries `docs.list.<id>`; the last tab has no key and is `docs.2`; the overflow button is
+/// `docs.more`. The wheel steps the shown tab.
+#[story(DocumentTabs<'static, usize>, covers = [], drive = Drive::Never)]
+fn document_tabs_keyed(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
+    let tabs = [
+        DocumentTab::new(0, "Photo.psd").key("docs.tab.0").list_key("0"),
+        DocumentTab::new(1, "Poster.psd").key("docs.tab.1").list_key("1"),
+        DocumentTab::new(2, "Scan.tif"),
+    ];
+    let shown = *data.value("shown", 0_usize);
+    DocumentTabs::new("Documents", &tabs).automation_key("docs").wheel_selects(true).selected(shown).show(ui).response.into()
 }
 
 /// VectorCraft's tabs (`DocumentTabLook::Semibold`): whole titles in the label's semibold face, the `*` of a modified
