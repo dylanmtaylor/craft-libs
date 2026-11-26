@@ -1,6 +1,14 @@
 use super::*;
 use craft_ui::testing::trial;
 
+#[trial]
+fn an_all_files_pattern_stays_a_bare_wildcard_on_the_portal() {
+    let (_, patterns) = wire(&Filter::new("files", &["*", "png"]));
+    assert!(patterns.iter().any(|(_, pattern)| pattern == "*"));
+    assert!(patterns.iter().any(|(_, pattern)| pattern == "*.png"));
+    assert!(!patterns.iter().any(|(_, pattern)| pattern == "*.*"));
+}
+
 /// A portal answer falls back to another dialog only when the portal failed: a quick code 2 is a
 /// dialog that never showed, a slow one is Esc, a queued cancel wins over a late answer, and a
 /// failed or empty answer is unavailable.
@@ -21,8 +29,8 @@ fn a_portal_answer_falls_back_only_when_it_failed() {
 
 #[trial]
 fn file_uris_become_local_paths() {
-    assert_eq!(file_uri_path("file:///home/me/Untitled-1.psd"), Some(PathBuf::from("/home/me/Untitled-1.psd")));
-    assert_eq!(file_uri_path("file:///home/me/A%20b%C3%A9.png"), Some(PathBuf::from("/home/me/A bé.png")));
+    assert_eq!(file_uri_path("file:///path/to/local/Untitled-1.psd"), Some(PathBuf::from("/path/to/local/Untitled-1.psd")));
+    assert_eq!(file_uri_path("file:///path/to/local/A%20b%C3%A9.png"), Some(PathBuf::from("/path/to/local/A bé.png")));
     assert_eq!(file_uri_path("file://localhost/tmp/x.png"), Some(PathBuf::from("/tmp/x.png")));
     assert_eq!(file_uri_path("sftp://host/x.png"), None);
     assert_eq!(file_uri_path("file://host/x.png"), None);

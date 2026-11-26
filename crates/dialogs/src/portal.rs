@@ -283,7 +283,7 @@ fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Canc
 /// A filter as the portal takes it: its label and one `*.ext` glob per pattern (the case-insensitive
 /// patterns [`Filter`] gives rfd).
 fn wire(filter: &Filter) -> (String, Vec<(u32, String)>) {
-    (filter.name.clone(), filter.patterns().iter().map(|p| (0u32, format!("*.{p}"))).collect())
+    (filter.name.clone(), filter.patterns().iter().map(|p| (0u32, if p == "*" { p.clone() } else { format!("*.{p}") })).collect())
 }
 
 /// The `SaveFile` options for `req`.
@@ -309,7 +309,7 @@ fn options<'a>(req: &'a SaveRequest, token: &'a str) -> HashMap<&'static str, Va
     o
 }
 
-/// `file:///home/me/A%20b.psd` → `/home/me/A b.psd`; `None` for other schemes.
+/// `file:///path/to/local/A%20b.psd` → `/path/to/local/A b.psd`; `None` for other schemes.
 // pc: apps/photocraft/src/portal_save.rs:134 file_uri_path
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
