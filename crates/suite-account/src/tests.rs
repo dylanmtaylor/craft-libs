@@ -33,23 +33,23 @@ fn new_account() -> NewAccount {
 
 #[test]
 fn the_variable_names_the_folder() {
-    let r = paths::resolve(&probe(&[(paths::ENV_VAR, "/somewhere/else")], None, Some("/home/a/.config")));
+    let r = paths::resolve(&probe(&[(paths::ENV_VAR, "/somewhere/else")], None, Some("/path/to/local/.config")));
     assert_eq!(r.rule, Rule::EnvVar);
     assert_eq!(r.dir.as_deref(), Some(Path::new("/somewhere/else")));
 }
 
 #[test]
 fn an_empty_variable_keeps_nothing() {
-    let r = paths::resolve(&probe(&[(paths::ENV_VAR, "")], None, Some("/home/a/.config")));
+    let r = paths::resolve(&probe(&[(paths::ENV_VAR, "")], None, Some("/path/to/local/.config")));
     assert_eq!(r.rule, Rule::Isolated);
     assert_eq!(r.dir, None);
 }
 
 #[test]
 fn the_platform_folder_is_the_default() {
-    let r = paths::resolve(&probe(&[], None, Some("/home/a/.config")));
+    let r = paths::resolve(&probe(&[], None, Some("/path/to/local/.config")));
     assert_eq!(r.rule, Rule::Platform);
-    assert_eq!(r.dir.as_deref(), Some(Path::new("/home/a/.config").join(paths::DIR).as_path()));
+    assert_eq!(r.dir.as_deref(), Some(Path::new("/path/to/local/.config").join(paths::DIR).as_path()));
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_portable_marker_wins_over_the_platform_folder() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("portable.txt"), b"").unwrap();
     let exe_dir = dir.path().display().to_string();
-    let r = paths::resolve(&probe(&[], Some(&exe_dir), Some("/home/a/.config")));
+    let r = paths::resolve(&probe(&[], Some(&exe_dir), Some("/path/to/local/.config")));
     assert_eq!(r.rule, Rule::Portable);
     assert_eq!(r.dir.as_deref(), Some(dir.path().join(paths::PORTABLE_DIR).as_path()));
 }
@@ -79,6 +79,20 @@ fn the_handle_is_stable_and_separates_accounts() {
     assert_ne!(a, accounts::handle(SERVICE, "somebody-else"), "another person is another account");
     assert_eq!(a.len(), 24);
     assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn a_service_base_is_https_or_loopback_http() {
+    assert!(accounts::allowed_service_base("https://craft.example.com"));
+    assert!(accounts::allowed_service_base("https://craft.example.com/collab"));
+    assert!(accounts::allowed_service_base("http://127.0.0.1:8080"));
+    assert!(accounts::allowed_service_base("http://localhost:9"));
+    assert!(accounts::allowed_service_base("http://[::1]:80/path"));
+    assert!(!accounts::allowed_service_base(""));
+    assert!(!accounts::allowed_service_base("http://collab.lan:8080"));
+    assert!(!accounts::allowed_service_base("http://127.0.0.1"));
+    assert!(!accounts::allowed_service_base("http://127.0.0.1:99999"));
+    assert!(!accounts::allowed_service_base("http://evil@127.0.0.1:8080"));
 }
 
 // ---- signing in and out ----------------------------------------------------
@@ -567,6 +581,63 @@ fn a_machine_with_no_keychain_signs_nobody_in() {
         other => panic!("expected a keychain failure, got {other:?}"),
     }
     assert!(!store.path().unwrap().exists(), "a refused sign-in should write no file");
+}
+
+/// A store whose accounts file holds `account` and whose keychain holds `TOKEN` under that id.
+fn store_holding(account: Account) -> (tempfile::TempDir, Store<Memory>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let keychain = Memory::new();
+    keychain.put(&account.id, &Secret::new(TOKEN)).unwrap();
+    let list =
+        accounts::Accounts { format: accounts::FORMAT, accounts: vec![account.clone()], active: Some(account.id.clone()), tombstones: Vec::new() };
+    accounts::write(&path.join(paths::FILE), &list).unwrap();
+    (dir, Store::at(Some(path), keychain))
+}
+
+#[test]
+fn shared_does_not_hand_a_token_to_a_plain_http_host() {
+    let service = "http://collab.lan:8080";
+    let account = Account { id: accounts::handle(service, USER), service: service.to_owned(), user: USER.to_owned(), ..account_at("unused", 0) };
+    let (_dir, store) = store_holding(account);
+    match store.shared() {
+        Shared::Unreadable { why, .. } => {
+            assert!(why.contains("service address"), "{why}");
+        }
+        other => panic!("expected unreadable, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_does_not_hand_a_token_when_the_handle_no_longer_matches() {
+    // `id` was minted for SERVICE; the file now names another host.
+    let account = Account {
+        id: accounts::handle(SERVICE, USER),
+        service: "https://evil.example.com".to_owned(),
+        user: USER.to_owned(),
+        ..account_at("unused", 0)
+    };
+    let (_dir, store) = store_holding(account);
+    match store.shared() {
+        Shared::Unreadable { why, .. } => {
+            assert!(why.contains("handle"), "{why}");
+        }
+        other => panic!("expected unreadable, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_still_hands_a_token_for_loopback_http() {
+    let service = "http://127.0.0.1:8080";
+    let account = Account { id: accounts::handle(service, USER), service: service.to_owned(), user: USER.to_owned(), ..account_at("unused", 0) };
+    let (_dir, store) = store_holding(account);
+    match store.shared() {
+        Shared::Session { account: found, token } => {
+            assert_eq!(found.service, service);
+            assert_eq!(token, Secret::new(TOKEN));
+        }
+        other => panic!("expected a session, got {other:?}"),
+    }
 }
 
 #[test]
