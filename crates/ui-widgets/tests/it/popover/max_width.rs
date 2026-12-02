@@ -10,7 +10,7 @@ use egui::Rect;
 use std::cell::Cell;
 
 const SNAP: f32 = 1.0;
-const PATH: &str = "/Users/someone/Documents/Projects/Broadcaster/Episodes/Season Two/Deliverables/Final cut";
+const PATH: &str = "/Volumes/Archive/Documents/Projects/Broadcaster/Episodes/Season Two/Deliverables/Final cut";
 
 /// The popover's rect and its link's, with or without a most width, and the most width the theme names.
 fn shown(most: bool) -> (Rect, Rect, f32) {
