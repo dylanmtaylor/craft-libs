@@ -1610,7 +1610,7 @@ fn a_browse_field_and_the_button_beside_it_keep_one_line_over_a_wide_note() {
         rows.push(Param::new(disk, "Captured and Generated", ParamKind::text("")).browse(PathKind::Folder));
         rows.push(Param::custom(format!("{disk}.same"), "", |ui, _, _| ui.button("Same as Project")).beside_previous());
         rows.push(
-            Param::read_only_text(format!("{disk}.path"), "", "Path: /var/path/to/local/Projects/a-project/look/run/dg-B4/up/shots/Previews")
+            Param::read_only_text(format!("{disk}.path"), "", "Path: /path/to/local/Videos/Wedding Edit/Previews/Long Folder Name For The Path Row")
                 .full_width(),
         );
     }
