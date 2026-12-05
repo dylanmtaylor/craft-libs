@@ -217,6 +217,32 @@ fn screenshot_params(mut params: Value) -> Value {
     }
 }
 
+/// A reply future over `rx` and the function that wakes it. The future reads `rx` when polled and otherwise parks its
+/// waker; the wake function wakes it after the sender sends or is dropped. A dropped sender resolves to
+/// `{"ok": false, "error": "request dropped"}`.
+pub fn reply(rx: std::sync::mpsc::Receiver<Value>) -> (std::sync::Arc<dyn Fn() + Send + Sync>, Pin<Box<dyn Future<Output = Value>>>) {
+    let waker = std::sync::Arc::new(std::sync::Mutex::new(None::<Waker>));
+    let wake_state = waker.clone();
+    let wake = std::sync::Arc::new(move || {
+        let waker = wake_state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    });
+    let future = std::future::poll_fn(move |cx| {
+        let mut parked = waker.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(value) => Poll::Ready(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Poll::Ready(json!({"ok": false, "error": "request dropped"})),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                *parked = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    });
+    (wake, Box::pin(future))
+}
+
 /// A timer for one call: `fired` turns true `ms` milliseconds from now and wakes the call. Dropping
 /// it clears the timer (harmless once fired) and frees the timer's callback, so a call leaves
 /// nothing behind. The timer comes from `setTimeout` on the global object, reached through

@@ -12,6 +12,7 @@ pub(crate) mod commands;
 pub(crate) mod contract;
 pub(crate) mod disabled_fade;
 pub(crate) mod disabled_response;
+pub(crate) mod disabled_solid;
 pub(crate) mod field_text_centred;
 pub(crate) mod focus_ring;
 pub(crate) mod form;
@@ -36,6 +37,7 @@ pub(crate) mod runtime;
 pub(crate) mod segmented;
 
 pub(crate) mod shrinking_tab_look;
+pub(crate) mod status_card_title;
 pub(crate) mod suite_rtl;
 pub(crate) mod suite_rules;
 pub(crate) mod suite_title;

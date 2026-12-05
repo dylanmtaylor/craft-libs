@@ -1,4 +1,5 @@
 pub(crate) mod alt_code;
+pub(crate) mod arrow_mods;
 pub(crate) mod chord_fallthrough;
 pub(crate) mod command_states;
 // `clipboard.rs` is platform-w3's trial (F-28); this file is shell-w1's, so its line is written here.
@@ -20,6 +21,7 @@ pub(crate) mod leftover_events;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod lifetime;
 pub(crate) mod memory;
+pub(crate) mod param_commands;
 pub(crate) mod part_request;
 pub(crate) mod paste;
 pub(crate) mod pen;

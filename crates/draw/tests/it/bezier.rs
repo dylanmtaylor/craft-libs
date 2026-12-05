@@ -183,6 +183,8 @@ struct State {
     handles: HandlesShown,
     anchors: AnchorsShown,
     segment_mark: SegmentMark,
+    body_drag: bool,
+    pressed_empty: bool,
     constrain: bool,
     rotation: f64,
     flip: bool,
@@ -257,6 +259,8 @@ fn harness_with(paths: Vec<EditPath>, pans: bool) -> Harness {
         handles: HandlesShown::Selected,
         anchors: AnchorsShown::All,
         segment_mark: SegmentMark::HandlesOnly,
+        body_drag: false,
+        pressed_empty: false,
         constrain: false,
         rotation: 0.0,
         flip: false,
@@ -309,6 +313,7 @@ fn harness_with(paths: Vec<EditPath>, pans: bool) -> Harness {
                 .handles(st.handles)
                 .anchors(st.anchors)
                 .segment_mark(st.segment_mark)
+                .body_drag(st.body_drag)
                 .constrain_path_dragging(st.constrain)
                 .show_at(ui, body.rect);
             if let (Some(tool), Some(pass)) = (st.canvas_tool, tool_pass(&body.env)) {
@@ -336,6 +341,7 @@ fn harness_with(paths: Vec<EditPath>, pans: bool) -> Harness {
         st.id = output.edit.response.id;
         st.seen.extend(output.edit.events.iter().map(kind));
         st.hover = output.hover;
+        st.pressed_empty |= output.pressed_empty;
         st.changes.extend(output.change);
         if let Some(select) = output.select {
             st.lone_selects += usize::from(output.edit.events.is_empty());
@@ -412,6 +418,75 @@ fn sel(path: u64, anchors: &[(usize, usize)]) -> PathSelection {
 
 /// A distance past any click slop.
 const FAR: f32 = 20.0;
+
+#[trial]
+fn a_press_in_the_fill_moves_the_whole_path_only_when_body_drag_is_on() {
+    let mut click = two_paths();
+    click.update(|st| st.body_drag = true);
+    let at = click.screen(p(100.0, 230.0));
+    click.press_at(at);
+    click.release_at(at);
+    assert!(click.state.borrow().changes.is_empty());
+    let mut h = two_paths();
+    h.update(|st| st.body_drag = true);
+    let at = h.screen(p(100.0, 230.0));
+    h.drag(at, vec2(30.0, 10.0));
+    let st = h.state.borrow();
+    assert!(matches!(st.changes.last(), Some(PathEdit::MoveAnchors { path: 2, anchors, .. }) if anchors.len() == 6));
+    assert_eq!((st.seen.first(), st.seen.last()), (Some(&Seen::Begin), Some(&Seen::Commit)));
+    assert!(!st.pressed_empty);
+    drop(st);
+    let mut h = two_paths();
+    let at = h.screen(p(100.0, 230.0));
+    h.drag(at, vec2(30.0, 10.0));
+    assert!(h.state.borrow().pressed_empty);
+    assert!(h.state.borrow().changes.is_empty());
+    let mut h = two_paths();
+    h.update(|st| st.body_drag = true);
+    let at = h.screen(p(100.0, 230.0));
+    h.fixture.hold(egui::Modifiers::SHIFT);
+    h.drag(at, vec2(30.0, 5.0));
+    assert!(matches!(h.last_change(), Some(PathEdit::MoveAnchors { by, .. }) if by.y == 0.0));
+    let mut h = two_paths();
+    h.update(|st| st.body_drag = true);
+    let at = h.screen(p(100.0, 230.0));
+    h.press_at(at);
+    h.move_to(at + vec2(20.0, 0.0));
+    h.fixture.key(egui::Key::Escape, egui::Modifiers::NONE).settle();
+    h.release_at(at + vec2(20.0, 0.0));
+    assert!(h.state.borrow().seen.contains(&Seen::Cancel));
+    assert!(!h.state.borrow().seen.contains(&Seen::Commit));
+    for point in [p(60.0, 200.0), p(100.0, 200.0)] {
+        let mut h = two_paths();
+        h.update(|st| st.body_drag = true);
+        let at = h.screen(point);
+        h.drag(at, vec2(0.0, 20.0));
+        assert!(!matches!(h.last_change(), Some(PathEdit::MoveAnchors { anchors, .. }) if anchors.len() == 6));
+    }
+    let mut h = harness(vec![path_a()]);
+    h.update(|st| st.body_drag = true);
+    let at = h.screen(p(200.0, 100.0));
+    h.drag(at, vec2(20.0, 0.0));
+    assert!(h.state.borrow().pressed_empty);
+}
+
+// With body drag on, a press outside every fill is still the Direct tool's marquee: the rectangle selects the anchors
+// inside it on the path it sweeps, leaves the anchors outside it alone and moves nothing.
+#[trial]
+fn with_body_drag_on_a_drag_from_outside_the_fills_marquees_the_anchors_inside() {
+    let mut h = two_paths();
+    h.update(|st| st.body_drag = true);
+    let from = h.screen(p(40.0, 180.0));
+    let to = h.screen(p(150.0, 280.0));
+    h.drag(from, to - from);
+    let st = h.state.borrow();
+    assert_eq!(st.selection.path, Some(2), "the swept path is the one edited: {:?}", st.selection);
+    let square = [(0, 0), (0, 1), (0, 2), (0, 3)].map(|(s, k)| KnotRef::new(s, k));
+    assert!(square.iter().all(|k| st.selection.anchors.contains(k)), "every anchor inside is selected: {:?}", st.selection);
+    let line = [(1, 0), (1, 1)].map(|(s, k)| KnotRef::new(s, k));
+    assert!(!line.iter().any(|k| st.selection.anchors.contains(k)), "the anchors outside are not: {:?}", st.selection);
+    assert!(st.changes.is_empty(), "the marquee moves nothing: {:?}", st.changes);
+}
 
 // `hit_test` answers what a press takes, without a pass: handles, then anchors, then segments, in a rotated and
 // flipped view, as the overlay's own press does.
@@ -2187,4 +2262,26 @@ fn the_outline_of_a_corner_that_turns_back_on_itself_stays_near_the_path() {
     let (lines, farthest) = line_reach(fixture.frame_shapes(), red_line);
     assert!(lines > 0, "the overlay strokes the path");
     assert!(farthest <= 2.0 + 1e-3, "the outline reaches {farthest} line widths past the path");
+}
+
+/// The direction handles' lines lie under the marks: an anchor's mark is painted after every handle line that meets it,
+/// so no line crosses a selected anchor's square (a mask's vertex read with the accent line through it).
+#[trial]
+fn handle_lines_lie_under_the_anchor_marks() {
+    let mut h = harness(vec![path_a()]);
+    h.update(|st| (st.handles, st.selection) = (HandlesShown::All, sel(1, &[(0, 2)])));
+    let anchor = h.screen(p(260.0, 60.0));
+    let shapes = h.fixture.frame_shapes();
+    let is_line = |shape: &egui::Shape| match shape {
+        egui::Shape::Path(path) => path.points.len() == 2 && path.points.iter().any(|q| q.distance(anchor) < 0.5),
+        egui::Shape::LineSegment { points, .. } => points.iter().any(|q| q.distance(anchor) < 0.5),
+        _ => false,
+    };
+    let is_mark = |shape: &egui::Shape| {
+        let bounds = shape.visual_bounding_rect();
+        !is_line(shape) && bounds.contains(anchor) && bounds.width() < 24.0 && bounds.height() < 24.0
+    };
+    let last_line = shapes.iter().rposition(is_line).expect("the anchor's handle lines are painted");
+    let last_mark = shapes.iter().rposition(is_mark).expect("the anchor's mark is painted");
+    assert!(last_mark > last_line, "the anchor's mark (shape {last_mark}) is painted over its handle lines (last at {last_line})");
 }

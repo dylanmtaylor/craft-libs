@@ -149,7 +149,7 @@ fn screen(
 
 #[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
 fn start_screen(ui: &mut Ui, data: &mut StoryData) -> StoryOutput {
-    let pinned = [pinned_folder("/home/user/Pictures"), pinned_folder("/home/user/Projects")];
+    let pinned = [pinned_folder("/home/user/Pictures"), pinned_folder("/srv/projects/Projects")];
     screen(ui, data, Choice::default(), &plain_files(), &pinned, &plain_templates(), Extras::default())
 }
 
@@ -204,6 +204,55 @@ fn start_screen_greeting(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
         .layout(StartLayout::Greeting)
         .title("Good afternoon")
         .more_templates("More templates")
+        .show(ui)
+        .into()
+}
+
+/// FilmCraft's Import page (`GreetingInset::PageMargin`): the greeting page a page margin from its room's edges, its
+/// title in the page-title role.
+#[story(StartScreen<'static>, covers = [], drive = Drive::Never, title = "Greeting at the page margin")]
+fn start_screen_greeting_page_margin(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
+    let (files, templates) = (plain_files(), plain_templates());
+    let (mut view, mut sort) = (RecentView::default(), RecentSort::default());
+    crate::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(super::GreetingInset::PageMargin);
+        },
+        |ui| {
+            StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &files)
+                .templates(&templates)
+                .now(NOW)
+                .layout(StartLayout::Greeting)
+                .title("Import")
+                .show(ui)
+                .into()
+        },
+    )
+}
+
+/// Recent files one line each (`RecentRows::Inline`, FilmCraft's Import page): the name, then its folder muted.
+#[story(StartScreen<'static>, covers = [], drive = Drive::Never, title = "Greeting with inline recent rows")]
+fn start_screen_greeting_inline_rows(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
+    let files: Vec<RecentFile> = plain_files().into_iter().map(|file| file.icon(IconId::new("sequence"))).collect();
+    let (mut view, mut sort) = (RecentView::default(), RecentSort::default());
+    StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &files)
+        .now(NOW)
+        .layout(StartLayout::Greeting)
+        .recent_rows(RecentRows::Inline)
+        .show(ui)
+        .into()
+}
+
+#[story(StartScreen<'static>, covers = [], drive = Drive::Never)]
+fn greeting_with_max_recent_0(ui: &mut Ui, _: &mut StoryData) -> StoryOutput {
+    let (files, templates) = (plain_files(), plain_templates());
+    let (mut view, mut sort) = (RecentView::default(), RecentSort::default());
+    StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &files)
+        .templates(&templates)
+        .layout(StartLayout::Greeting)
+        .title("Good afternoon")
+        .max_recent(0)
         .show(ui)
         .into()
 }
