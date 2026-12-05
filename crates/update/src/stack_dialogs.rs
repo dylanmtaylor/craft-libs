@@ -5,17 +5,20 @@
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, OnceLock};
 
+use craft_theme::Variant;
 use craft_theme::variant::Tone;
 use craft_ui::buttons::Link;
-use craft_ui::contract::{Bind, Show as _, ShowContainer as _};
-use craft_ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, StackDialog, dialog_id};
-use craft_ui::display::{Picture, PictureSize, Shade, Spinner, Text};
+use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft_ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, PromptLook, StackDialog, dialog_id};
+use craft_ui::display::{Badge, BadgeShape, Picture, PictureSize, Shade, Spinner, Text};
 use craft_ui::layout_components::{Row, Stack};
+use craft_ui::list::ThumbSize;
 use craft_ui::notices::Notice;
 use craft_ui::runtime::env::{Env, Label};
 use craft_ui::runtime::focus::Initial;
 use craft_ui::runtime::words::CommonWords;
 use craft_ui::sections::{DialogRole, FooterButton};
+use craft_ui::style::TypeRole;
 use egui::{ColorImage, Context, Ui};
 
 use crate::app::App;
@@ -52,7 +55,10 @@ craft_ui::words! {
         later: "updateDialog.later" = "Later";
         whats_new: "updateDialog.whatsNew" = "What's New";
         releases_listed: "updateDialog.releasesListed" = "All releases are listed at";
-        version_line: template "updateDialog.versionLine" = "v{running} - {version}";
+        /// The head's second line while a release is offered: the running version, then the new one.
+        version_line: template "updateDialog.versionLine" = "v{running} to {version}";
+        /// The tag beside the app's name while the head offers a release.
+        offered: "updateDialog.offered" = "Update";
         by_developer: template "updateDialog.byDeveloper" = "by {developer}";
         installing: "updateDialog.installing" = "Installing…";
         check_title: "updateDialog.checkTitle" = "Check for Updates";
@@ -128,24 +134,34 @@ impl Subject {
     }
 
     /// The icon, the name, the developer and `version_line`, as the head of both dialogs. An app without a
-    /// decodable icon shows its initial in the icon's place.
-    fn head(&self, ui: &mut Ui, words: &UpdateWords, icon: &IconCell, version_line: &str) {
+    /// decodable icon shows its initial in the icon's place. A head that offers a release (`offer`) tags the name
+    /// with the accent's "Update" tag, as the ArtCraft updater marked its prompt.
+    fn head(&self, ui: &mut Ui, words: &UpdateWords, icon: &IconCell, version_line: &str, offer: bool) {
         let image = icon.get_or_init(|| self.icon_png.and_then(icon_image)).as_ref();
         Row::new().show(ui, |ui, _| {
             match image {
                 Some(image) => {
-                    Picture::new("", self.icon_key(), &|| image.clone()).extent(PictureSize::Icon).show(ui);
+                    // The app's mark beside the name and version lines, a medium thumbnail, as the ArtCraft updater's head
+                    // set it beside both lines, not an inline icon of the first.
+                    Picture::new("", self.icon_key(), &|| image.clone()).extent(PictureSize::Thumb(ThumbSize::Medium)).show(ui);
                 }
                 None => {
                     Text::new(self.name.chars().next().map_or_else(|| "A".to_owned(), String::from)).show(ui);
                 }
             }
+            // The name with its developer after it on one line, the versions under them in the monospace face, as the
+            // ArtCraft updater set its head.
             Stack::new().show(ui, |ui, _| {
-                Text::new(self.name).show(ui);
-                if let Some(app) = self.app {
-                    Text::new(words.by_developer.fill(&[("developer", app.developer)])).shade(Shade::Muted).show(ui);
-                }
-                Text::new(version_line.to_owned()).shade(Shade::Muted).show(ui);
+                Row::new().show(ui, |ui, _| {
+                    Text::new(self.name).role(TypeRole::Title).show(ui);
+                    if let Some(app) = self.app {
+                        Text::new(words.by_developer.fill(&[("developer", app.developer)])).shade(Shade::Muted).show(ui);
+                    }
+                    if offer {
+                        Badge::new(words.offered.clone()).shape(BadgeShape::Tag).variant(Variant::PRIMARY).show(ui);
+                    }
+                });
+                Text::new(version_line.to_owned()).role(TypeRole::Mono).shade(Shade::Muted).show(ui);
             });
         });
     }
@@ -298,28 +314,26 @@ impl UpdatePromptDialog {
         } else {
             None
         };
-        let shown = Dialog::prompt(words.available_title.clone())
-            .buttons(buttons)
-            .initial_focus(initial)
-            .close_on_enter(enabled)
-            .opened(Bind::bound(&mut self.open))
-            .show(ui, |ui, _| {
-                Stack::new().show(ui, |ui, _| {
-                    subject.head(ui, &words, icon, &version_line);
-                    if let Some(status) = status {
-                        Notice::new(Tone::Warn, status.clone()).show(ui);
+        let prompt = Dialog::prompt(words.available_title.clone());
+        // An app whose prompts are message boxes keeps the release sentence to the message line.
+        let prompt = if env.get::<PromptLook>() == PromptLook::Message { prompt.message_line() } else { prompt };
+        let shown = prompt.buttons(buttons).initial_focus(initial).close_on_enter(enabled).opened(Bind::bound(&mut self.open)).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                subject.head(ui, &words, icon, &version_line, true);
+                if let Some(status) = status {
+                    Notice::new(Tone::Warn, status.clone()).show(ui);
+                }
+                match &busy_label {
+                    Some(label) => busy(ui, label),
+                    None => {
+                        Text::new(message.clone()).show(ui);
                     }
-                    match &busy_label {
-                        Some(label) => busy(ui, label),
-                        None => {
-                            Text::new(message.clone()).show(ui);
-                        }
-                    }
-                    if safe_web_link(&release.html_url) {
-                        Link::new(words.whats_new.clone()).url(release.html_url.clone()).show(ui);
-                    }
-                });
+                }
+                if safe_web_link(&release.html_url) {
+                    Link::new(words.whats_new.clone()).url(release.html_url.clone()).show(ui);
+                }
             });
+        });
         (shown.output, choices)
     }
 }
@@ -543,7 +557,7 @@ impl UpdateCheckDialog {
             Stack::new().show(ui, |ui, _| {
                 if let Some(version) = &version {
                     let version_line = words.version_line.fill(&[("running", running), ("version", version)]);
-                    subject.head(ui, &words, icon, &version_line);
+                    subject.head(ui, &words, icon, &version_line, true);
                     if !self_updating {
                         Notice::new(Tone::Warn, words.cannot_auto_update.clone()).show(ui);
                     }
@@ -561,7 +575,7 @@ impl UpdateCheckDialog {
                     }
                     return;
                 }
-                subject.head(ui, &words, icon, &format!("v{running}"));
+                subject.head(ui, &words, icon, &format!("v{running}"), false);
                 match status {
                     Status::Checking => busy(ui, &words.checking.clone()),
                     Status::UpToDate => {

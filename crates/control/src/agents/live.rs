@@ -517,9 +517,7 @@ fn launch_command(cli: &Path, exe: &str, install: &Install, is_file: &dyn Fn(&Pa
 }
 
 /// How Windows starts the app at `app`: through Explorer, as a double-click would. The app is then
-/// no child of the CLI, so it outlives the MCP client ending the CLI's process tree (Claude Code
-/// does on Windows), and it runs outside the container of a Microsoft Store client (Claude
-/// Desktop): there, new files under `%APPDATA%` land in the client's package, where the app
+/// no child of the CLI, so it outlives the MCP client ending the CLI's process tree, and it runs outside the container of a Microsoft Store client: there, new files under `%APPDATA%` land in the client's package, where the app
 /// started from the Start menu would never see them. Explorer reads a comma as a separator, so
 /// such a path is started directly. (`%WINDIR%` can be empty under a Store client, hence
 /// `%SystemRoot%`.)
