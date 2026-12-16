@@ -803,6 +803,9 @@ impl<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static> Component for 
                 cx.core.memory.shown::<MenuAt>(sub(cx.core.id, MENU_AT)).0 = Some(at);
                 popup.open(cx);
             }
+        } else {
+            // A group whose menu lost its rows closes the menu, so it does not open again by itself when they return.
+            cx.popup("panel_menu").close(cx);
         }
         // A titled header has no tab row: its drag band is the group's stop.
         if self.take_focus && self.titled && cx.part_if_declared(GRIP).is_some() {
