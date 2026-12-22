@@ -46,6 +46,7 @@ pub(crate) mod liquify;
 pub(crate) mod live_preview;
 pub(crate) mod marquee_shift_shorter_side;
 pub(crate) mod perspective_warp;
+pub(crate) mod photo_filter_dialog_select;
 pub(crate) mod photo_filter_radios;
 pub(crate) mod pin_warp;
 pub(crate) mod raw_develop;

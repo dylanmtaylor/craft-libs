@@ -4,6 +4,12 @@ All crates share the workspace version. See [the versioning policy](docs/version
 
 ## Unreleased
 
+### craft-imaging: Photo Filter's preset select in a dialog
+
+- In a dialog (`AdjustContext::dialog`), `PhotoFilterEditor`'s preset select stays enabled while Color is selected, and
+  picking a preset selects Filter and sets the preset's colour. The Properties panel keeps the select disabled under
+  Color.
+
 ### craft-pathops: a point inside a thin curved wall
 
 - `interior_point` finds a point in a curved wall much thinner than the shape is large, such as a ring 2,000 across with

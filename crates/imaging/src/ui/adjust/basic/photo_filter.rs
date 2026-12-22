@@ -232,7 +232,8 @@ impl std::ops::Deref for PhotoFilterOutput {
 /// Luminosity.
 ///
 /// - Filter or Color is view state of the editor, Color at first when the value's colour is no preset
-///   ([`PhotoFilterPreset::of`]). The preset select is disabled while Color is selected.
+///   ([`PhotoFilterPreset::of`]). In the Properties panel the preset select is disabled while Color is selected; in a
+///   dialog it stays enabled, and picking a preset there selects Filter.
 /// - The preset select lists exactly [`PhotoFilterPreset::ALL`]. It shows the colour's preset, else the preset it
 ///   showed last (Warming Filter (85) at first); picking one is a `Set` of its colour.
 /// - Selecting Filter while the colour is no preset is a `Set` of the shown preset's colour: the custom colour is
@@ -288,7 +289,7 @@ impl<'a> PhotoFilterEditor<'a> {
                         Radio::new(false).label(words.filter.clone()).show(ui);
                         preset_edit = Some(
                             Select::new(words.filter.clone(), Bind::given(listed), &entries)
-                                .enabled(!use_color)
+                                .enabled(!use_color || context.is_dialog())
                                 .sizing(Sizing::Content)
                                 .id_salt("preset")
                                 .show(ui),
@@ -304,7 +305,10 @@ impl<'a> PhotoFilterEditor<'a> {
                 });
             });
             let mode = group.output.value().copied();
-            let picked = preset_edit.as_ref().and_then(|picked| picked.value()).copied().filter(|&entry| entry != listed);
+            let chosen = preset_edit.as_ref().and_then(|picked| picked.value()).copied();
+            // A pick sets the preset's colour unless the colour is that preset's already (the listed preset picked from
+            // Color after a custom colour still sets it).
+            let picked = chosen.filter(|&entry| entry != listed || !entry.color().same_rgb8(now.color));
             let to_filter = use_color && mode == Some(false);
             let mut run = Run::start(&mut value, context, now, cx.memory::<FilterMemory>().began);
             if let Some(entry) = picked {
@@ -319,11 +323,12 @@ impl<'a> PhotoFilterEditor<'a> {
             run.push(cx, preserve, |now, on| PhotoFilter { preserve_luminosity: *on, ..*now });
             let memory = cx.memory::<FilterMemory>();
             memory.began = run.began();
-            memory.use_color = Some(mode.unwrap_or(use_color));
+            // Picking a preset selects Filter (from Color, only a dialog's select takes a pick).
+            memory.use_color = Some(if chosen.is_some() { false } else { mode.unwrap_or(use_color) });
             memory.preset = Some(picked.unwrap_or(listed));
             if pick_color.is_some() {
                 memory.asked = Some(now.color);
-            } else if picked.is_some() || mode.is_some_and(|mode| mode != use_color) {
+            } else if chosen.is_some() || mode.is_some_and(|mode| mode != use_color) {
                 // The user moved on without an answer: a later change of the colour is no answer of the swatch.
                 memory.asked = None;
             }
