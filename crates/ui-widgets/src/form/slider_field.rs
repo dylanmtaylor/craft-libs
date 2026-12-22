@@ -7,6 +7,7 @@ use crate::contract::{
     Access, Accessible as _, Bind, BindCheck, BindMut, Common, Component, Cx, Edit as _, EditResponse, FieldLayout, Focus as _, MeasureCx, Outcome,
     PaintUi, Props as _, Role, SideLabel, Sizing, Validity, WordSetCx as _,
 };
+use crate::display::Text;
 use crate::primitives::TextRun;
 use crate::runtime::access::{FieldLabel, FieldLabelRole};
 use crate::runtime::env::{EnvView, Label, LengthUnits, UnitKind};
@@ -207,6 +208,11 @@ pub struct SliderField<'a> {
     /// Where the number field shows its unit, without changing the units it accepts in typed text.
     #[prop]
     unit_placement: UnitPlacement,
+    /// A unit written after the number field, outside its box, at the end of the stacked layout's caption line
+    /// ("Density: [25] %"): the field then draws no unit of its own, as with `UnitPlacement::After`, and still reads
+    /// the unit's spellings in typed text. The inline layout ignores it.
+    #[prop(into)]
+    unit_beside: Option<Label>,
     /// Which part of the track is filled.
     #[prop]
     fill: SliderFill,
@@ -264,6 +270,8 @@ pub struct SliderField<'a> {
     blank_when_disabled: bool,
     /// The number field's size from this pass's measure, which runs before `paint`.
     field_size: Vec2,
+    /// The width `unit_beside` takes with its gap, from this pass's measure; zero without one.
+    unit_beside_width: f32,
     /// The field's range alert of this pass, which `finish` reports.
     out_of_range: Option<RangeAlert>,
     /// The field refused a typed entry that is not a number this pass, which `finish` reports.
@@ -352,6 +360,7 @@ impl<'a> SliderField<'a> {
             typing_decimals: None,
             unit: None,
             unit_placement: UnitPlacement::Inside,
+            unit_beside: None,
             fill: SliderFill::Start,
             hue: None,
             track_face: None,
@@ -369,6 +378,7 @@ impl<'a> SliderField<'a> {
             edit_target: None,
             blank_when_disabled: false,
             field_size: Vec2::ZERO,
+            unit_beside_width: 0.0,
             out_of_range: None,
             rejected: false,
             invalid: false,
@@ -438,7 +448,12 @@ impl<'a> SliderField<'a> {
             lengths: self.lengths,
             typing_decimals: self.typing_decimals,
             unit: self.unit.clone(),
-            unit_placement: self.unit_placement,
+            // A unit written beside the field (stacked only) is not drawn in it too.
+            unit_placement: if self.unit_beside.is_some() && self.layout == SliderFieldLayout::Stacked {
+                UnitPlacement::After
+            } else {
+                self.unit_placement
+            },
             fill: self.fill,
             hue: self.hue,
             thumb: self.thumb,
@@ -796,8 +811,10 @@ impl Component for SliderField<'_> {
                 // less room than its usual width (a popover sized narrower than its rows), it takes that room down to
                 // its least, so the slider ends inside its container instead of past its edge.
                 let caption = cx.layout(&TextRun::new(cx.resolved.label)).size().x;
+                self.unit_beside_width =
+                    self.unit_beside.as_ref().map_or(0.0, |unit| cx.style.inline_gap + cx.layout(&TextRun::new(unit.as_str())).size().x);
                 let least_slider = cx.child("least", &mut look.slider(&name, look.on_track(shown), None, None), Proposal::Min);
-                let least = (caption + cx.style.inline_gap + field.x).max(least_slider.x);
+                let least = (caption + cx.style.inline_gap + field.x + self.unit_beside_width).max(least_slider.x);
                 let ideal = slider.x.max(cx.style.width).max(least);
                 let width = match (cx.proposal, cx.room) {
                     (Proposal::Min, _) => least,
@@ -904,7 +921,13 @@ impl Component for SliderField<'_> {
                     Some(tooltip) => slider.tooltip(tooltip.clone()),
                     None => slider,
                 };
-                let typed = ui.labelled("field", place(field), cx.label(), SideLabel::new().layout(FieldLayout::Line).scrub(true), field_view);
+                // A unit beside the field takes the line's end, and the caption and field the rest.
+                let (line, unit) = split_end(field, self.unit_beside_width);
+                let typed = ui.labelled("field", place(line), cx.label(), SideLabel::new().layout(FieldLayout::Line).scrub(true), field_view);
+                if let Some(text) = self.unit_beside.clone() {
+                    let gap = cx.style.inline_gap.min(unit.width());
+                    let _ = ui.child("unit", place(unit.with_min_x(unit.min.x + gap)), Text::new(text));
+                }
                 (typed, ui.child("slider", place(track), slider))
             }
             SliderFieldLayout::Inline => {
@@ -980,6 +1003,12 @@ fn arrange(size: Vec2, gap: f32, field_size: Vec2) -> (Rect, Rect) {
     let track = (size.x - field - gap).max(0.0);
     let height = if field_size.y > 0.0 { field_size.y.min(size.y) } else { size.y };
     (Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(track, size.y)), Rect::from_min_size(pos2(size.x - field, 0.0), Vec2::new(field, height)))
+}
+
+/// `line` split into the part before its last `width` points and those points, in logical coordinates.
+fn split_end(line: Rect, width: f32) -> (Rect, Rect) {
+    let cut = (line.max.x - width.max(0.0)).max(line.min.x);
+    (line.with_max_x(cut), line.with_min_x(cut))
 }
 
 /// The first line's and the slider's rects in a room of `size`, in logical coordinates from the start edge: a line of

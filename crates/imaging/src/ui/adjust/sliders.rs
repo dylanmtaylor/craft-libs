@@ -58,6 +58,8 @@ pub struct AdjustField {
     pub unreadable: Option<f64>,
     /// A range hint for a row that displays a signed, unitless number.
     signed_unitless_range_tip: Option<WordTemplate>,
+    /// The unit written after the number field instead of inside it ([`AdjustField::unit_beside`]).
+    unit_beside: Option<Label>,
 }
 
 impl AdjustField {
@@ -73,6 +75,7 @@ impl AdjustField {
             track: AdjustTrack::Plain,
             unreadable: None,
             signed_unitless_range_tip: None,
+            unit_beside: None,
         }
     }
 
@@ -80,6 +83,15 @@ impl AdjustField {
     #[must_use]
     pub fn unit_kind(mut self, kind: UnitKind) -> Self {
         self.unit_kind = Some(kind);
+        self
+    }
+
+    /// The row writes `unit` after its number field, outside the field's box, instead of the unit inside it
+    /// (`SliderField::unit_beside`): a Properties row such as Photo Filter's "Density: [25] %". Typed text still reads
+    /// the [`unit_kind`](Self::unit_kind)'s spellings.
+    #[must_use]
+    pub fn unit_beside(mut self, unit: impl Into<Label>) -> Self {
+        self.unit_beside = Some(unit.into());
         self
     }
 
@@ -136,6 +148,9 @@ impl AdjustField {
         }
         if let Some(kind) = self.unit_kind {
             slider = slider.unit_kind(kind);
+        }
+        if let Some(unit) = &self.unit_beside {
+            slider = slider.unit_beside(unit.clone());
         }
         if let Some(unreadable) = self.unreadable {
             // The locale's reader, as the field's own codec has it, with words that are not numbers read as `unreadable`.
