@@ -4,6 +4,13 @@ All crates share the workspace version. See [the versioning policy](docs/version
 
 ## Unreleased
 
+### craft-dialogs: a Windows Save dialog starts on the first file type
+
+- On Windows a Save dialog starts on the first type it offers, whose extension a name without one gets. It started on
+  the type picked in the last dialog, even one that was cancelled, so after picking TIFF and cancelling, the next Save
+  As offered `.tif` although the app listed PSD first. The Save dialog now goes through wfd (MIT), which sets the type
+  it starts on; Open and Folder dialogs still go through rfd.
+
 ### craft-pathops: a point inside a thin curved wall
 
 - `interior_point` finds a point in a curved wall much thinner than the shape is large, such as a ring 2,000 across with

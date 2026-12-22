@@ -146,3 +146,26 @@ fn a_dialog_that_closes_at_once_is_asked_again_without_a_parent() {
     assert_eq!(run((Answer::Cancelled, slow), (picked.clone(), at_once)), (Answer::Cancelled, false), "a slow empty answer is a cancel");
     assert_eq!(run((picked.clone(), at_once), (Answer::Cancelled, at_once)), (picked, false), "a quick pick is a pick");
 }
+
+/// The Windows Save dialog starts on the first type: the extension a bare name gets is that type's, in the order the
+/// app listed the types, and every type keeps its place with its `*.ext` patterns. A folder that is gone is left out,
+/// since the dialog refuses to open on it; one that exists is the folder it opens in.
+#[trial]
+fn the_windows_save_dialog_starts_on_the_first_type_and_skips_a_gone_folder() {
+    use crate::native::WindowsSave;
+
+    let here = std::env::temp_dir();
+    let gone = here.join("craft-dialogs-no-such-folder-26069");
+    let dialog = |directory: &std::path::Path| {
+        FileDialog::save().filter("PSD", &["psd"]).filter("TIFF", &["tif", "TIFF"]).file_name("Untitled-1").directory(directory)
+    };
+    let save = WindowsSave::of(&dialog(&gone));
+    assert_eq!(save.extension, "psd", "a bare name takes the first type's extension");
+    let names: Vec<&str> = save.types.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["PSD", "TIFF"], "the types keep the app's order");
+    assert!(save.types[1].1.contains("*.tif") && save.types[1].1.contains("*.tiff"), "each extension is a pattern: {:?}", save.types[1]);
+    assert_eq!(save.file_name, "Untitled-1");
+    assert!(save.folder.is_empty(), "a gone folder is not given to the dialog");
+    let shown = WindowsSave::of(&dialog(&here));
+    assert!(!shown.folder.is_empty(), "an existing folder is");
+}

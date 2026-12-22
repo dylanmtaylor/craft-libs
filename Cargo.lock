@@ -2617,6 +2617,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "wfd",
  "zbus",
 ]
 
@@ -14971,6 +14972,16 @@ name = "weezl"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4ca08e5ef825b65b056d9efbd95c8750683f0a6d0466d02e96dc2e4e360f3d2"
+
+[[package]]
+name = "wfd"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c17bbfb155305bcb79144f568c3b796275ba4db5d5856597bc85acefe29b819"
+dependencies = [
+ "libc",
+ "winapi",
+]
 
 [[package]]
 name = "wgpu"

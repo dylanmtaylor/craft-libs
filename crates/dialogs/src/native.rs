@@ -7,7 +7,11 @@
 //!   the blocking `runModal` (`modal_future.rs:79-118`), the crash this crate exists to avoid, so
 //!   a sheet starts only with a parent in a running app ([`crate::macos::sheet_parent`]). Open and
 //!   Folder don't go through rfd at all on macOS: see [`crate::macos`].
-//! - Windows: the dialog runs on a thread rfd starts when the worker first polls the future.
+//! - Windows: the dialog runs on a thread rfd starts when the worker first polls the future. rfd
+//!   never sets the type a Save dialog starts on, so Windows brought back the type picked in the
+//!   last dialog, even a cancelled one, while the name took the first type's extension. A Save
+//!   dialog goes through wfd instead, on the worker thread, and starts on the first type
+//!   ([`windows_save`]).
 //! - Linux and the BSDs: the desktop portal (zenity as a fallback) works when the worker polls the
 //!   future; rfd's optional GTK3 backend runs on rfd's own GTK thread. A portal that cannot show
 //!   its dialog answers "nothing picked" at once, which reads like a cancel; [`timed`] tells the
@@ -124,11 +128,89 @@ fn show_file<W: HasWindowHandle + HasDisplayHandle>(d: FileDialog, hint: SaveHin
         }
         kind => (plain_answer(retried(dialog, bare, kind)), Shown::default()),
     };
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
+    #[cfg(windows)]
+    let (pending, shown) = match d.kind {
+        Kind::Save => (plain_answer(windows_save(&d, parent.and_then(win32_parent))), Shown::default()),
+        kind => (plain_answer(rfd_pick(dialog, kind)), Shown::default()),
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
     let (pending, shown) = (plain_answer(rfd_pick(dialog, d.kind)), Shown::default());
     // The worker can't be gone: it waits for this. If it were, its reply answers Unavailable.
     let _ = worker.send(pending);
     shown
+}
+
+/// The handle of `parent`'s Win32 window, as a number: a window handle is not `Send`, so the
+/// worker thread makes it a handle again.
+#[cfg(windows)]
+fn win32_parent<W: HasWindowHandle>(parent: &W) -> Option<isize> {
+    match parent.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// What the Windows Save dialog of `d` is given: the title, each type as its name and its
+/// `*.ext` patterns, the suggested name, the folder it opens in (`""` for none, or for a folder
+/// that is gone, which the dialog would refuse to open on) and the extension a bare name gets:
+/// the first type's, the type the dialog starts on.
+#[cfg(any(windows, test))]
+pub(crate) struct WindowsSave {
+    pub(crate) title: String,
+    pub(crate) types: Vec<(String, String)>,
+    pub(crate) file_name: String,
+    pub(crate) folder: String,
+    pub(crate) extension: String,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsSave {
+    /// The Save dialog of `d`.
+    pub(crate) fn of(d: &FileDialog) -> Self {
+        let types = d
+            .filters
+            .iter()
+            .map(|filter| {
+                let patterns: Vec<String> = crate::filter::patterns(&filter.extensions, false).iter().map(|ext| format!("*.{ext}")).collect();
+                (filter.name.clone(), patterns.join(";"))
+            })
+            .collect();
+        let folder = d
+            .directory
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .and_then(|dir| dir.to_str())
+            .map(|dir| dir.strip_prefix(r"\\?\").unwrap_or(dir).to_owned())
+            .unwrap_or_default();
+        let extension =
+            d.filters.first().and_then(|filter| crate::filter::patterns(&filter.extensions, false).into_iter().next()).unwrap_or_default();
+        WindowsSave { title: d.title.clone().unwrap_or_default(), types, file_name: d.file_name.clone().unwrap_or_default(), folder, extension }
+    }
+}
+
+/// The Windows Save dialog of `d`, owned by the window `owner`. It always starts on the first type,
+/// whose extension a bare name gets, whatever type an earlier dialog ended on. The future shows the
+/// dialog when the worker first polls it and blocks the worker until the dialog closes.
+#[cfg(windows)]
+fn windows_save(d: &FileDialog, owner: Option<isize>) -> Pending {
+    let save = WindowsSave::of(d);
+    Box::pin(async move {
+        let params = wfd::DialogParams {
+            title: &save.title,
+            file_types: save.types.iter().map(|(name, patterns)| (name.as_str(), patterns.as_str())).collect(),
+            file_type_index: 1,
+            default_extension: &save.extension,
+            file_name: &save.file_name,
+            folder: &save.folder,
+            owner: owner.map(|hwnd| hwnd as wfd::HWND),
+            ..wfd::DialogParams::default()
+        };
+        match wfd::save_dialog(params) {
+            Ok(saved) => Answer::Saved { path: saved.selected_file_path, filter: None },
+            Err(wfd::DialogError::UserCancelled) => Answer::Cancelled,
+            Err(why) => Answer::Unavailable(format!("the Save dialog failed: {why:?}")),
+        }
+    })
 }
 
 fn plain_answer(pending: Pending) -> Pending<DialogAnswer> {
