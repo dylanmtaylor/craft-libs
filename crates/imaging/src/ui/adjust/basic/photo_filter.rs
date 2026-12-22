@@ -3,12 +3,12 @@
 use craft_theme::Srgba;
 use craft_ui::choice::{Checkbox, Radio, RadioGroup, Swatch};
 use craft_ui::contract::{
-    Bind, EditResponse, Entry, LabelKind, Outcome, Pattern, Props as _, Remember as _, Show as _, ShowContainer as _, SideLabel, Sizing,
+    Bind, CaptionColon, EditResponse, Entry, LabelKind, Outcome, Pattern, Props as _, Remember as _, Show as _, ShowContainer as _, SideLabel, Sizing,
 };
 use craft_ui::form::Field;
 use craft_ui::layout_components::Row;
 use craft_ui::pickers::Select;
-use craft_ui::runtime::env::{Label, UnitKind};
+use craft_ui::runtime::env::{Label, UnitKind, with_env};
 use craft_ui::runtime::requests::ColorRequest;
 use egui::Ui;
 
@@ -232,6 +232,8 @@ impl std::ops::Deref for PhotoFilterOutput {
 ///   one is a `Set` of its colour.
 /// - The swatch asks for a colour through [`PhotoFilterOutput::pick_color`].
 /// - Density 0..100 %, default 25 on a reset; Preserve Luminosity a `Set`.
+/// - In a dialog the captions take no colon and the checkbox reads "Preserve luminosity", as in the reference
+///   application's Photo Filter dialog; the Properties panel keeps "Preserve Luminosity".
 #[must_use = "show the editor with `show`"]
 #[derive(Pattern)]
 pub struct PhotoFilterEditor<'a> {
@@ -257,52 +259,61 @@ impl<'a> PhotoFilterEditor<'a> {
         let PhotoFilterEditor { label, mut value, context } = self;
         let words = words(ui);
         let mut out = None;
-        let shown = editor_group(ui, label, context, |ui, cx| {
-            let now = read(&mut value, cx).unwrap_or_default();
-            let preset = PhotoFilterPreset::of(now.color);
-            let use_color = cx.memory::<FilterMemory>().use_color.unwrap_or(preset.is_none());
-            let mut preset_edit = None;
-            let mut pick_color = None;
-            let group = RadioGroup::new(words.filter.clone(), Bind::given(use_color)).show(ui, |ui, _| {
-                let mut entries: Vec<Entry<Option<PhotoFilterPreset>>> = Vec::new();
-                if preset.is_none() {
-                    entries.push(Entry::new(None, words.custom.clone()));
-                }
-                entries.extend(PhotoFilterPreset::ALL.into_iter().map(|each| Entry::new(Some(each), each.label(&words))));
-                Field::new(words.filter.clone()).side(SideLabel::new().kind(LabelKind::Hidden)).id_salt("filter").show(ui, |ui, _| {
-                    Row::new().show(ui, |ui, _| {
-                        Radio::new(false).label(words.filter.clone()).show(ui);
-                        preset_edit = Some(
-                            Select::new(words.filter.clone(), Bind::given(preset), &entries)
-                                .enabled(!use_color)
-                                .sizing(Sizing::Content)
-                                .id_salt("preset")
-                                .show(ui),
-                        );
-                    });
-                });
-                Field::new(words.color.clone()).side(SideLabel::new().kind(LabelKind::Hidden)).id_salt("color").show(ui, |ui, _| {
-                    Row::new().show(ui, |ui, _| {
-                        Radio::new(true).label(words.color.clone()).show(ui);
-                        let swatch =
-                            Swatch::new(words.filter_color.clone(), now.color).picker(COLOR_KEY).enabled(use_color).id_salt("swatch").show(ui);
-                        pick_color = swatch.pick_color;
-                    });
-                });
-            });
-            let mode = group.output.value().copied();
-            let mut run = Run::start(&mut value, context, now, cx.memory::<FilterMemory>().began);
-            if let Some(&entry) = preset_edit.as_ref().and_then(|picked| picked.value()).filter(|&&entry| entry != preset) {
-                run.set(cx, &words.filter, PhotoFilter { color: entry.map_or(now.color, PhotoFilterPreset::color), ..now });
+        let dialog = context.is_dialog();
+        let preserve_label = if dialog { words.photo_filter_preserve_luminosity.clone() } else { words.preserve_luminosity.clone() };
+        let bare = |scope: &mut craft_ui::runtime::env::Overrides| {
+            if dialog {
+                scope.values.set(CaptionColon::Bare);
             }
-            let density = AdjustField::new("density", words.density.clone(), 0.0..=100.0, DENSITY_DEFAULT).unit_kind(UnitKind::Percent);
-            run.slider_row(ui, cx, &density, now.density, |now, density| PhotoFilter { density, ..*now });
-            let preserve = Checkbox::new(Bind::given(now.preserve_luminosity)).label(words.preserve_luminosity.clone()).show(ui);
-            run.push(cx, preserve, |now, on| PhotoFilter { preserve_luminosity: *on, ..*now });
-            let memory = cx.memory::<FilterMemory>();
-            memory.began = run.began();
-            memory.use_color = Some(mode.unwrap_or(use_color));
-            out = Some((run.finish(), pick_color));
+        };
+        let shown = with_env(ui, bare, |ui| {
+            editor_group(ui, label, context, |ui, cx| {
+                let now = read(&mut value, cx).unwrap_or_default();
+                let preset = PhotoFilterPreset::of(now.color);
+                let use_color = cx.memory::<FilterMemory>().use_color.unwrap_or(preset.is_none());
+                let mut preset_edit = None;
+                let mut pick_color = None;
+                let group = RadioGroup::new(words.filter.clone(), Bind::given(use_color)).show(ui, |ui, _| {
+                    let mut entries: Vec<Entry<Option<PhotoFilterPreset>>> = Vec::new();
+                    if preset.is_none() {
+                        entries.push(Entry::new(None, words.custom.clone()));
+                    }
+                    entries.extend(PhotoFilterPreset::ALL.into_iter().map(|each| Entry::new(Some(each), each.label(&words))));
+                    Field::new(words.filter.clone()).side(SideLabel::new().kind(LabelKind::Hidden)).id_salt("filter").show(ui, |ui, _| {
+                        Row::new().show(ui, |ui, _| {
+                            Radio::new(false).label(words.filter.clone()).show(ui);
+                            preset_edit = Some(
+                                Select::new(words.filter.clone(), Bind::given(preset), &entries)
+                                    .enabled(!use_color)
+                                    .sizing(Sizing::Content)
+                                    .id_salt("preset")
+                                    .show(ui),
+                            );
+                        });
+                    });
+                    Field::new(words.color.clone()).side(SideLabel::new().kind(LabelKind::Hidden)).id_salt("color").show(ui, |ui, _| {
+                        Row::new().show(ui, |ui, _| {
+                            Radio::new(true).label(words.color.clone()).show(ui);
+                            let swatch =
+                                Swatch::new(words.filter_color.clone(), now.color).picker(COLOR_KEY).enabled(use_color).id_salt("swatch").show(ui);
+                            pick_color = swatch.pick_color;
+                        });
+                    });
+                });
+                let mode = group.output.value().copied();
+                let mut run = Run::start(&mut value, context, now, cx.memory::<FilterMemory>().began);
+                if let Some(&entry) = preset_edit.as_ref().and_then(|picked| picked.value()).filter(|&&entry| entry != preset) {
+                    run.set(cx, &words.filter, PhotoFilter { color: entry.map_or(now.color, PhotoFilterPreset::color), ..now });
+                }
+                let density = AdjustField::new("density", words.density.clone(), 0.0..=100.0, DENSITY_DEFAULT).unit_kind(UnitKind::Percent);
+                run.slider_row(ui, cx, &density, now.density, |now, density| PhotoFilter { density, ..*now });
+                let preserve = Checkbox::new(Bind::given(now.preserve_luminosity)).label(preserve_label.clone()).show(ui);
+                run.push(cx, preserve, |now, on| PhotoFilter { preserve_luminosity: *on, ..*now });
+                let memory = cx.memory::<FilterMemory>();
+                memory.began = run.began();
+                memory.use_color = Some(mode.unwrap_or(use_color));
+                out = Some((run.finish(), pick_color));
+            })
         });
         let (edit, pick_color) = out.map_or((None, None), |(edit, pick_color)| (Some(edit), pick_color));
         PhotoFilterOutput { edit: lifted(edit, shown.output), pick_color }
