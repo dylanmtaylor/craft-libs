@@ -1734,6 +1734,7 @@ dependencies = [
  "craft-unix-connect",
  "craft-update",
  "craft-usd",
+ "craft-utm",
  "craft-vbox",
  "craft-vcard",
  "craft-vdi",
