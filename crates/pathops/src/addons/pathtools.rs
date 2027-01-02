@@ -50,6 +50,7 @@ pub use shared_edge::{
 pub use slide::{MAX_SLIDE, slide_anchor, slide_stops, slide_t_at};
 pub use tangent_circle::{Circle, MAX_TANGENT_CIRCLE_SEGMENTS, MAX_TANGENT_CIRCLES, TangentCircleError, tangent_circle_segments, tangent_circles};
 pub use tangents::{Coincide, MAX_TANGENT_SEGMENTS, Outline, OutlineError, Tangent, TangentKind, common_tangents};
+pub(crate) use trim::part;
 pub use trim::{Span, slice, span_at, spans, without_spans};
 
 pub use tangent_circle::{SegmentCircle, circles_of_radius, circles_through};
@@ -68,6 +69,9 @@ pub const MAX_ADDED_PER_SEGMENT: usize = 100;
 const ACCURACY: f64 = 1e-6;
 /// Shorter than this (pt) is no handle and no distance.
 const TINY: f64 = 1e-9;
+/// Two lengths along a path of up to about 10,000 pt that differ by less than this (pt) are the same: a measured length and
+/// the cuts at the ends of what is measured are together off by less.
+const SAME_LENGTH: f64 = 1e-4;
 
 /// The parameter at distance `s` along `c`, whose length is `len`. kurbo makes the solver's
 /// accuracy relative to the length, and on a curve longer than about 1.8e10 an absolute

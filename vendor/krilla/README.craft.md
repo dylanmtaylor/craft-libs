@@ -35,6 +35,9 @@ itself omits those texts. Its examples and four CC0 ICC profiles are retained wi
 | `patches/26-free-written-chunks.patch` | Each chunk is freed once it is written to the file | `chunk_container.rs`, `pdf.rs` |
 | `patches/27-device-n-registration.patch` | DeviceN colors that hold registration | `graphics/{color,device_n,shading_function}.rs` |
 | `patches/28-png-palette-length.patch` | PNG palettes that end inside a color | `graphics/image.rs` |
+| `patches/29-separation-images.patch` | Images in the tints of one spot color | `graphics/image.rs` |
+| `patches/30-replacement-text.patch` | One replacement text for glyphs drawn in several calls | `content.rs`, `error.rs`, `graphics/optional_content.rs`, `surface.rs`, `text/group.rs` |
+| `patches/31-alpha-smoothing.patch` | Smoothing of an image and of its alpha channel | `configure/validate.rs`, `graphics/image.rs` |
 
 Each patch applies with `patch -p1` from this directory, in numeric order, to the pristine
 crate. `SOURCE.json` records, for every retained file, the upstream hash (`upstream_sha256`)
@@ -620,3 +623,56 @@ deferred decoder and the bitmap glyphs of a font don't get to it.
 Test: `a_png_with_a_cut_palette_is_refused` in `crates/pdf/tests/writing.rs`.
 
 Dropping the patch: remove it once the `png` release Krilla uses returns an error.
+
+## 29: images in the tints of one spot color
+
+The tint transform of a DeviceN space (patch 06) is a PostScript calculator function, which PDF/A
+export refuses, so a PDF/A file can't have the images of patch 07. A Separation space has an
+exponential function, and its fallback color can be RGB or gray as well as CMYK.
+
+- `CustomImage::separation_space` (default `None`) gives an `ImageColorspace::DeviceN` image a
+  Separation space: one sample per pixel, 0 = no ink. `CustomImage::device_n_space` is then not
+  read. `ImageColorspace` has no new variant, so exhaustive matches still compile.
+- Images without it are written as before.
+
+Tests: `crates/pdf/tests/print_color.rs` (`a_separation_image_*`).
+
+Dropping the patch: remove it once Krilla has images in Separation spaces.
+
+## 30: replacement text over several draws
+
+`Surface::draw_glyphs` writes `/ActualText` for a cluster of several glyphs only when one call draws
+them all. The parts of a cluster that are turned by different angles, as on a curved path, need a
+call each. Each call wrote the text of the whole cluster, so readers repeated it for every part.
+
+- `Surface::start_replacement_text(text)` and `Surface::end_replacement_text()`, both returning
+  `KrillaResult<()>`, write `/Span << /ActualText (…) >> BDC` … `EMC` around the calls.
+- The calls inside, also those in a group, opacity or mask pushed there, write no `/ActualText` and
+  no `/ReversedChars`. They still set the character mappings of their glyphs
+  (`map_replaced_glyphs`), but a glyph with an empty text range gets none, so that a use of it
+  outside the replacement text can set one. The validators that require a mapping for every glyph
+  report a glyph without one.
+- The marks share the stack of the optional content marks (patch 12) and its rules, and return
+  `KrillaError::UnbalancedOptionalContent`. A replacement text inside another is refused too.
+- Text drawn without them is written as before.
+
+Tests: `crates/pdf/tests/unicode_writing.rs` (`a_cluster_drawn_in_turned_parts_has_one_replacement_text`,
+`a_replacement_text_left_open_is_an_error`).
+
+Dropping the patch: remove it once Krilla can write one replacement text around several draws.
+
+## 31: smoothing of an image and of its alpha channel
+
+Krilla has one `interpolate` setting for an image, and writes it as `/Interpolate` on the image and
+on its soft mask. It also takes two images made from the same file for one image when their settings
+differ, so the second one gets the settings of the first.
+
+- `CustomImage::interpolate_alpha` (default `None`) sets `/Interpolate` of the soft mask. `None`
+  uses the setting of the image.
+- A soft mask that asks for smoothing is a `ValidationError::ImageInterpolation`, as an image is.
+- PNG, JPEG, GIF and WebP images of the same data are written once for each color profile and
+  `interpolate` setting, and the images of `Image::from_rgba8` once for each size.
+
+Tests: `crates/pdf/tests/image_smoothing.rs`.
+
+Dropping the patch: remove it once Krilla has a setting for the soft mask and tells such images apart.

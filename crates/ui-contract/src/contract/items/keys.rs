@@ -18,7 +18,6 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
         let len = self.source.len();
         let mode = Self::select_mode(comp);
         let cells = layout.column_count() > 0 && Self::selects_cells(comp);
-        let page = self.page_rows(layout, view);
         // Under `ItemKeys::Cursor` the arrows are the collection's cursor's, which its `update` took before this step:
         // the ones it left move no lead either.
         let cursor = comp.items().item_keys == crate::contract::collection::ItemKeys::Cursor;
@@ -40,6 +39,8 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
             let start = lead
                 .map(|at| (at, self.lead.column))
                 .map(|lead| if cells && mods.extend { self.cell_head(comp, layout).unwrap_or(lead) } else { lead });
+            // Only a page move reads the page, which looks for the first row that shows.
+            let page = if matches!(mv, NavMove::PageUp | NavMove::PageDown) { self.page_rows(layout, view) } else { 1 };
             let mut state = NavState::new().page(page).wrap(comp.items().arrows_wrap).column(start.map_or(self.lead.column, |(_, column)| column));
             state.lead = start.map(|(at, _)| at);
             state.anchor = lead.map(|at| self.anchor_at(at)).filter(|_| mods.extend);
@@ -59,19 +60,20 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
             };
             match step {
                 NavStep::Moved(to) if cells => {
-                    let reveal = self.cell_move(comp, layout, mv, to, state.column, mods);
-                    self.reveal_with(layout, reveal);
+                    let spot = self.cell_move(comp, layout, mv, to, state.column, mods);
+                    self.reveal_spot(layout, spot, self.input_at);
                 }
                 NavStep::Column(column) if cells => {
                     if let Some((at, _)) = start {
-                        let reveal = self.cell_move(comp, layout, mv, at, column, mods);
-                        self.reveal_with(layout, reveal);
+                        let spot = self.cell_move(comp, layout, mv, at, column, mods);
+                        self.reveal_spot(layout, spot, self.input_at);
                     }
                 }
                 // An arrow at the edge of the grid still runs the rules: it collapses the selection to the active cell.
                 NavStep::Stay if cells && !mods.lead && rows::cell_direction(mv, mods).is_some() => {
                     if let Some((at, column)) = start {
-                        self.cell_move(comp, layout, mv, at, column, mods);
+                        let spot = self.cell_move(comp, layout, mv, at, column, mods);
+                        self.reveal_spot(layout, spot, self.input_at);
                     }
                 }
                 NavStep::Column(column) => self.lead.column = column,
@@ -79,7 +81,7 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
                     self.move_lead(to, LeadSource::Keys);
                     if mods.extend && matches!(mode, SelectMode::Multi | SelectMode::Cells) {
                         let anchor = state.anchor.unwrap_or(to);
-                        self.change_by(SelectionChange::Set(self.range(anchor, to)), PickBy::Keys);
+                        self.change_by(SelectionChange::Set(self.range(Some(layout), anchor, to)), PickBy::Keys);
                     } else if !mods.lead && !mods.extend && comp.items().arrows_select {
                         self.pick_by(comp, to, false, false, PickBy::Keys);
                     }
@@ -162,8 +164,8 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
         self.column_keys(cx, lead_at.filter(|_| !header_held && !ignoring));
         // The pass's `update_inputs` turned an `Activate` intent into the keyed activation.
         let activated = cx.core.intents.take(Intent::Activate) || cx.core.activation.is_some_and(|activation| activation.by_key);
-        // The Enter of a rename field that a dropdown's list takes from it commits or ends the rename, which runs until
-        // the rows are drawn later in this pass: it activates no row, and the popup or menu the list is in stays open.
+        // An Enter that the opener of a dropdown hands the list while a rename is open there, as the window of the list does
+        // not have the keys yet, activates no row, and the popup or menu the list is in stays open.
         if activated && self.renaming.key.is_some() {
             cx.core.activation = None;
             return;

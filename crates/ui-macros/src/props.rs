@@ -216,9 +216,19 @@ const COLLECTION: &[Forwarded] = &[
     ("activate", "$ui::contract::ActivateOn", "Which gesture activates a row."),
     ("striped", "bool", "Odd rows are tinted: the item reads `ItemCx::row.striped`."),
     ("allow_empty", "bool", "A press on the empty space below the rows empties the selection."),
-    ("escape_clears", "bool", "Escape on the focused multi-select collection empties the selection; off, it stays with the commands around it."),
+    (
+        "escape_clears",
+        "bool",
+        "Escape on the focused multi-select collection empties the selection, unless it closes the popover, flyout, menu or dialog around \
+         it; off, it stays with the commands around it.",
+    ),
     ("select_all", "bool", "Select All on the focused multi-select collection selects its rows; off, it stays with the commands around it."),
     ("lead_on_open", "$ui::contract::LeadOnOpen", "Where the lead lands when rows first show."),
+    (
+        "settled_lead",
+        "$ui::contract::SettledLead",
+        "What is reported when the row of a lead that no key had placed leaves the source and the lead goes to the row now in its place.",
+    ),
     ("hover_lead", "$ui::contract::HoverLead", "What the pointer moving over the rows changes: nothing, the lead, or the lead and the selection."),
     ("arrows_select", "bool", "The arrow keys select the row they move the lead to; off, they move the lead only."),
     ("arrows_wrap", "bool", "The arrow keys wrap from the last item to the first and back."),
@@ -282,6 +292,11 @@ const COLLECTION: &[Forwarded] = &[
         "A click with modifiers on a row's thumbnail picks as on the row; off, it is left to the thumbnail's own command.",
     ),
     ("primary_picks", "bool", "Whether only a primary click picks an item, leaving secondary and middle clicks to menus or panning."),
+    (
+        "menu_moves_lead",
+        "bool",
+        "Whether a secondary click moves the lead to the item whose menu it opens; off, only a primary press moves the lead.",
+    ),
 ];
 
 /// The `ContainerProps` builders a `#[container]` field forwards: the ones a collection or container takes from its
