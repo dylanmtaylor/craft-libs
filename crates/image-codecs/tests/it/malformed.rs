@@ -3,6 +3,7 @@
 use crate::common;
 use common::*;
 use craft_image_codecs::*;
+use craft_png::test_support::{cut_palette_png, ico, indexed_png};
 use proptest::prelude::*;
 
 fn tight() -> DecodeOptions {
@@ -28,12 +29,70 @@ fn samples() -> Vec<(Format, Vec<u8>)> {
         let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}: run `cargo xtask corpus --all`", p.display()));
         v.push((Format::Heif, bytes));
     }
-    // Extra variants: interlaced PNG, ASCII PNM, CMYK JPEG.
+    // Extra variants include interlaced PNG, ASCII PNM, CMYK JPEG, and ICO with an indexed PNG.
     let img = synth(19, 13, ChannelLayout::Rgb, SampleType::U8, 1, 0.3);
     v.push((Format::Png, encode(&img, Format::Png, &EncodeOptions { png_interlaced: true, ..Default::default() }).unwrap()));
     v.push((Format::Pnm, b"P3\n2 2\n255\n0 1 2 3 4 5 6 7 8 9 10 11\n".to_vec()));
     v.push((Format::Jpeg, encode(&synth(19, 13, ChannelLayout::Cmyk, SampleType::U8, 1, 0.3), Format::Jpeg, &EncodeOptions::default()).unwrap()));
+    v.push((Format::Ico, ico(1, &indexed_png(1, 1, &[10, 20, 30]).unwrap())));
+    v.push((Format::Ico, ico(1, &cut_palette_png(1, 1).unwrap())));
+    // JPEG 2000 is read-only. Its decoder panics on the third file in a build with overflow checks.
+    #[cfg(feature = "jp2")]
+    {
+        use crate::jp2_memory::{opacity_after_254_colors, palette_file, uneven_levels};
+        v.extend([palette_file(1), uneven_levels(5), opacity_after_254_colors()].map(|file| (Format::Jp2, file)));
+    }
+    // TIFF files with a JPEG strip. The JPEG decoder panics on the second one.
+    #[cfg(feature = "tiff")]
+    {
+        use crate::tiff_ycbcr::gray_jpeg_strip;
+        v.push((Format::Tiff, gray_jpeg_strip([0x22, 0x11, 0x11], &[&[1, 2, 3]])));
+        v.push((Format::Tiff, gray_jpeg_strip([0x11, 0x22, 0x11], &[&[1], &[2], &[3]])));
+    }
+    // The other read-only formats.
+    v.extend([crate::pcx::color_planes(), crate::pcx::palette_of_256()].map(|file| (Format::Pcx, file)));
+    #[cfg(feature = "xpm")]
+    v.push((Format::Xpm, crate::xpm::SAMPLE.to_vec()));
+    #[cfg(feature = "dicom")]
+    v.push((Format::Dicom, dicom()));
     v
+}
+
+/// A DICOM file of 2 x 2 gray pixels with 8 bits.
+#[cfg(feature = "dicom")]
+fn dicom() -> Vec<u8> {
+    let element = |group: u16, number: u16, kind: &[u8; 2], value: &[u8]| {
+        let length = (value.len() as u16).to_le_bytes();
+        [&group.to_le_bytes()[..], &number.to_le_bytes(), kind, &length, value].concat()
+    };
+    let short = |number: u16, value: u16| element(0x0028, number, b"US", &value.to_le_bytes());
+    [
+        vec![0; 128],
+        b"DICM".to_vec(),
+        element(0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0"),
+        short(0x0002, 1),
+        element(0x0028, 0x0004, b"CS", b"MONOCHROME2\0"),
+        short(0x0010, 2),
+        short(0x0011, 2),
+        short(0x0100, 8),
+        short(0x0101, 8),
+        short(0x0102, 7),
+        short(0x0103, 0),
+        // Two zero bytes and the length in four bytes come before the pixels.
+        element(0x7FE0, 0x0010, b"OB", b""),
+        vec![4, 0, 0, 0, 0, 51, 102, 255],
+    ]
+    .concat()
+}
+
+/// The files of HEIF, AVIF and JPEG XL come from a corpus or from an encoder, which a build can lack. Tests of their own
+/// cut them short.
+#[test]
+fn feature_config_every_format_that_is_read_has_a_sample() {
+    let samples = samples();
+    for f in Format::ALL.into_iter().filter(|f| caps(*f).read && !matches!(f, Format::Heif | Format::Avif | Format::Jxl)) {
+        assert!(samples.iter().any(|(format, bytes)| *format == f && decode_as_with(f, bytes, &tight()).is_ok()), "{f:?}");
+    }
 }
 
 fn no_panic(f: Format, bytes: &[u8]) {
@@ -212,9 +271,9 @@ proptest! {
     }
 
     #[test]
-    fn feature_config_mutated_valid_files_never_panic(which in 0usize..40, pos in any::<usize>(), val in any::<u8>(), cut in any::<usize>()) {
+    fn feature_config_mutated_samples_never_panic(which in 0usize..samples_cached().len(), pos in any::<usize>(), val in any::<u8>(), cut in any::<usize>()) {
         let s = samples_cached();
-        let (f, bytes) = &s[which % s.len()];
+        let (f, bytes) = &s[which];
         let mut b = bytes.clone();
         let p = pos % b.len();
         b[p] = val;

@@ -13,15 +13,15 @@ use super::words::PickerWords;
 use crate::buttons::IconButton;
 use crate::contract::{
     Bind, BindMut, CollectionEvent, Common, Component, Cx, Edit as _, EditResponse, Entry, Focus as _, Input, LeadSource, MeasureCx, Outcome,
-    Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Props as _, Remember as _, Role, ShowCollection as _, WordSetCx as _,
-    step_stop, step_stops,
+    Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Props as _, Remember as _, Role, SettledLead, ShowCollection as _,
+    WordSetCx as _, step_stop, step_stops,
 };
 use crate::list::{List, ListRow, TreeLeaves};
 use crate::primitives::{TextKey, TextOptions, TextRun};
 use crate::runtime::env::Label;
 use crate::runtime::overlay::CloseReason;
 use crate::text::number::ladder_steps;
-use crate::text::{Adornment, place, reserve};
+use crate::text::{Adornment, adorned_height, place, reserve};
 use craft_behavior::nav::{ValueAxes, WheelRule, wheel_notches};
 use craft_behavior::{HitLevel, HitPriority, NavMove, PartKey, PlainText, Preview, Proposal, Selection, Sense};
 use craft_i18n::matcher::Matcher;
@@ -64,7 +64,8 @@ pub struct ComboBoxOutput {
     /// The field's edit.
     pub edit: EditResponse<String>,
     /// What this pass did to the preview of the option under the pointer or the keyboard row of the open list: it ends
-    /// when the pointer leaves the rows, the list closes or a row is picked. The field's text and value stay.
+    /// when the pointer leaves the rows, the option leaves the list, the list closes or a row is picked. The field's text
+    /// and value stay.
     pub preview: Preview<String>,
 }
 
@@ -218,12 +219,15 @@ impl Component for ComboBox<'_> {
     /// scrolls the rest, so only the chevron's room counts.
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
         let current = cx.value().map_or("", String::as_str);
-        let placeholder = self.placeholder.as_ref().map_or("", Label::as_str);
-        let texts = self.options.iter().filter_map(|option| option.value().map(String::as_str)).chain([current, placeholder]);
-        let widest = texts.map(|text| cx.field_text(&TextRun::new(text))).fold(Vec2::ZERO, Vec2::max);
+        let look = crate::text::FieldStyle::sample_text(&cx.style.text);
+        let placeholder = cx.field_text(&TextRun::new(self.placeholder.as_ref().map_or("", Label::as_str)).look(&look));
+        let look = look.as_written();
+        let texts = self.options.iter().filter_map(|option| option.value().map(String::as_str)).chain([current]);
+        let widest = texts.map(|text| cx.field_text(&TextRun::new(text).look(&look))).fold(placeholder, Vec2::max);
         let text = if cx.proposal == Proposal::Min { 0.0 } else { widest.x };
         let name = cx.words::<PickerWords>().combo_options.clone();
-        Vec2::new(text + reserve(cx.style, &[], &Self::trailing(name, cx.env.get())), widest.y)
+        let trailing = Self::trailing(name, cx.env.get());
+        Vec2::new(text + reserve(cx.style, &[], &trailing), widest.y.max(adorned_height(cx.style, &[], &trailing)))
     }
 
     fn parts(&mut self, _: Rect, cx: &mut PartsCx<'_, Self>) {
@@ -244,7 +248,7 @@ impl Component for ComboBox<'_> {
             }
         }
         if let Some(value) = value.or(Some(&self.empty)) {
-            cx.text(text_key(), placed.text, &PlainText, value, &self.text_options());
+            cx.text(text_key(), placed.text, &PlainText, value, &self.text_options().set_in(&cx.style.text));
         }
     }
 
@@ -306,8 +310,8 @@ impl Component for ComboBox<'_> {
     /// row the keys make active puts its text in the field as a change of the typing run; the list's Escape puts back
     /// the text from before the keys. A pick comes back as `Activate` (Enter or a click) and puts the option's text
     /// in the field. The row under the pointer or the keys is previewed (the field's value stays); the preview ends
-    /// when the pointer leaves the rows, a row is picked or the list closes. Each pass reports only its own input's
-    /// events, so a rerun pass with no new lead reports `Unchanged`.
+    /// when the pointer leaves the rows, the row leaves the list, a row is picked or the list closes. Each pass reports
+    /// only its own input's events, so a rerun pass with no new lead reports `Unchanged`.
     fn overlay(&mut self, ui: &mut OverlayUi<'_>, cx: &mut Cx<'_, Self>) {
         crate::menu::text_menu(ui, cx, &self.text_options());
         let popup = cx.popup("options");
@@ -331,6 +335,7 @@ impl Component for ComboBox<'_> {
                 .selection(Bind::given(selection))
                 .filter(&query, |key| vec![labels[*key].clone()])
                 .ranked(true)
+                .settled_lead(SettledLead::Silent)
                 .show_items(ui, &rows, &mut |key, _| rows.row(*key, current, decorate, None));
             under_pointer = shown.shown.iter().find(|row| row.hovered).map(|row| row.key);
             over_rows = under_pointer.is_some();
@@ -346,7 +351,11 @@ impl Component for ComboBox<'_> {
             }
         }
         if let Some(value) = picked.and_then(|key| options.get(key)).and_then(Entry::value) {
-            cx.memory::<Typing>().keyed = None;
+            // The text the keys put in stays the draft for a pass, and as a new draft it would open the list again.
+            let draft = cx.text(&text_key()).and_then(|outcome| outcome.draft.clone());
+            let typing = cx.memory::<Typing>();
+            typing.keyed = None;
+            typing.draft = draft;
             self.end_preview(cx);
             cx.set(value.clone());
             popup.close(cx);
@@ -361,16 +370,26 @@ impl Component for ComboBox<'_> {
             self.show_preview(cx, text.clone(), true);
         }
         // A preview the pointer proposed ends when the pointer leaves the rows. The list keeps its lead on the row, so
-        // the pointer coming back to that row reports no move: the row under it proposes again.
-        let (by_pointer, led) = {
+        // the pointer coming back to that row reports no move: the row under it proposes again. A preview of an option
+        // the list no longer shows (the host took it out, or its label does not match the typed text) ends too. The row
+        // then under the pointer proposes as soon as the list finds the pointer on it, in this pass or in the next one.
+        let matcher = Matcher::new(&cx.env.folder(), &query);
+        let listed = |text: &String| {
+            let mut entries = options.iter().zip(&labels);
+            entries.any(|(option, label)| option.value() == Some(text) && matcher.score(label.as_str()).is_some())
+        };
+        let (by_pointer, led, lead_gone) = {
             let typing = cx.memory::<Typing>();
-            (typing.lead_by_pointer, typing.lead.is_some())
+            let gone = typing.lead.as_ref().is_some_and(|text| !listed(text));
+            (typing.lead_by_pointer, typing.lead.is_some(), gone)
         };
         if picked.is_none() {
-            if by_pointer && !over_rows {
+            let ends = lead_gone || (by_pointer && !over_rows);
+            if ends {
                 self.end_preview(cx);
-            } else if over_rows
-                && !led
+            }
+            if over_rows
+                && (ends || !led)
                 && let Some(text) = under_pointer.and_then(|key| options.get(key)).and_then(Entry::value)
             {
                 self.show_preview(cx, text.clone(), true);

@@ -15,7 +15,7 @@ mod dds;
 mod dds_oracle;
 #[cfg(feature = "dds")]
 mod dds_write;
-#[cfg(all(target_os = "linux", any(feature = "dds", feature = "dpx", feature = "fits", feature = "sgi")))]
+#[cfg(target_os = "linux")]
 mod decode_peak_memory;
 mod decode_warnings;
 #[cfg(feature = "exr")]
@@ -34,6 +34,8 @@ mod exr_stream;
 mod fidelity;
 mod gif_frames;
 mod heif;
+#[cfg(feature = "jp2")]
+mod jp2_codestream;
 mod jp2_feature;
 #[cfg(feature = "jp2")]
 mod jp2_memory;

@@ -721,27 +721,79 @@ fn an_install_that_is_undone_leaves_the_files_of_another_program() {
 }
 
 /// Another program's copy of the new font takes its place, and a file is in the place of the folder of
-/// removals.
+/// removals. The replaced font stays in the temporary folder, also when a sweep finds that folder old, and when
+/// there is no record to say that it is kept.
 #[test]
 fn an_install_that_is_undone_keeps_a_replaced_font_without_the_folder_of_removals() {
+    for (has_record, name) in [(true, "A.ttf.old"), (false, "A.ttf.old.kept")] {
+        let f = Fixture::new();
+        let family = f.store.dir.join("family");
+        std::fs::create_dir(&family).unwrap();
+        std::fs::write(family.join("A.ttf"), b"old").unwrap();
+        let removing = f.store.dir.join(super::super::REMOVING);
+        std::fs::write(&removing, b"").unwrap();
+        let stage = Stage::new(&f.store.dir).unwrap();
+        let staged = [stage.write("A.ttf", b"new").unwrap()];
+        let commit = Commit::apply(Folder::ByPath(family.clone()), &stage, &staged, &go_on).unwrap();
+        let copy = f.root.join("copy");
+        std::fs::write(&copy, b"new").unwrap();
+        std::fs::rename(&copy, family.join("A.ttf")).unwrap();
+        if !has_record {
+            std::fs::remove_file(stage.dir.join(".install.json")).unwrap();
+        }
+
+        let error = commit.undo(Error::Cancelled).to_string();
+        let kept = stage.dir.clone();
+        drop(stage);
+        assert_eq!(std::fs::read(family.join("A.ttf")).unwrap(), b"new");
+        assert!(error.contains(&format!("kept for recovery in {}. Failed", kept.display())), "{error}");
+        assert_eq!(std::fs::read(kept.join(name)).unwrap(), b"old");
+
+        std::fs::remove_file(&removing).unwrap();
+        std::fs::remove_file(family.join("A.ttf")).unwrap();
+        drop(f.store.lock().unwrap());
+        #[cfg(unix)]
+        {
+            let old = std::time::SystemTime::now() - 2 * super::super::STALE;
+            std::fs::File::open(&kept).unwrap().set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+            f.store.sweep_staging();
+        }
+        assert_eq!(std::fs::read(kept.join(name)).unwrap(), b"old", "has_record: {has_record}");
+        assert_eq!(entries(&family), [""; 0], "has_record: {has_record}");
+    }
+}
+
+/// The same when nothing in the temporary folder can be changed: the error says that the font isn't safe there, and
+/// the next call puts it back once its place is free.
+#[cfg(unix)]
+#[test]
+fn an_install_that_is_undone_tells_when_a_replaced_font_cannot_be_kept() {
+    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let family = f.store.dir.join("family");
     std::fs::create_dir(&family).unwrap();
     std::fs::write(family.join("A.ttf"), b"old").unwrap();
-    std::fs::write(f.store.dir.join(super::super::REMOVING), b"").unwrap();
     let stage = Stage::new(&f.store.dir).unwrap();
     let staged = [stage.write("A.ttf", b"new").unwrap()];
     let commit = Commit::apply(Folder::ByPath(family.clone()), &stage, &staged, &go_on).unwrap();
-    let copy = f.root.join("copy");
-    std::fs::write(&copy, b"new").unwrap();
-    std::fs::rename(&copy, family.join("A.ttf")).unwrap();
+    std::fs::write(family.join("A.ttf"), b"mine").unwrap();
+    let set_mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(&stage.dir.join(".install.json"), 0o400);
+    set_mode(&stage.dir, 0o500);
+    if std::fs::write(stage.dir.join("probe"), b"").is_ok() {
+        skip_as_root();
+        return;
+    }
 
     let error = commit.undo(Error::Cancelled).to_string();
     let kept = stage.dir.clone();
     drop(stage);
-    assert_eq!(std::fs::read(family.join("A.ttf")).unwrap(), b"new");
+    set_mode(&kept, 0o700);
     assert!(error.contains(&format!("{} (move them soon", kept.display())), "{error}");
     assert_eq!(std::fs::read(kept.join("A.ttf.old")).unwrap(), b"old");
+    std::fs::remove_file(family.join("A.ttf")).unwrap();
+    drop(f.store.lock().unwrap());
+    assert_eq!(std::fs::read(family.join("A.ttf")).unwrap(), b"old");
 }
 
 #[test]
@@ -790,7 +842,8 @@ fn a_family_folder_that_cant_be_read_isnt_removed() {
         set_mode(mode);
         if std::fs::read_dir(f.folder(&family)).is_ok() && std::fs::metadata(&file).is_ok() {
             set_mode(0o755);
-            return; // Modes don't hold root back.
+            skip_as_root();
+            return;
         }
         let removed = f.store.remove_family(SOURCE, "My Sans");
         set_mode(0o755);
@@ -859,7 +912,8 @@ fn a_removal_the_manifest_cant_record_puts_the_copies_back() {
         set_mode(0o555);
         if std::fs::write(elsewhere.join("probe"), b"").is_ok() {
             set_mode(0o755);
-            return; // Modes don't hold root back.
+            skip_as_root();
+            return;
         }
         let removed = f.store.remove_family(&of.source, &of.family);
         set_mode(0o755);
@@ -1144,7 +1198,8 @@ fn a_copy_a_withdrawal_left_aside_stays_listed_until_it_is_deleted() {
         let (held, mode, usual) = if unreadable { (aside.as_path(), 0o000, 0o644) } else { (aside.parent().unwrap(), 0o555, 0o755) };
         set_mode(held, mode);
         if unreadable && std::fs::read(&aside).is_ok() {
-            return; // Modes don't hold root back.
+            skip_as_root();
+            return;
         }
         f.install(&[&font("My Sans", "Regular", 600)]);
         let listed = f.store.available_files(SOURCE, "My Sans");
@@ -1176,7 +1231,8 @@ fn withdrawing_again_deletes_only_an_unchanged_copy_left_aside() {
         let set_mode = |mode| std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(mode)).unwrap();
         set_mode(0o000);
         if std::fs::read(&aside).is_ok() {
-            return; // Modes don't hold root back.
+            skip_as_root();
+            return;
         }
         assert!(matches!(f.store.withdraw(SOURCE, "My Sans"), Err(Error::Io { .. })), "changed: {changed}");
         assert!(aside.exists() && f.store.is_available(SOURCE, "My Sans"), "changed: {changed}");
@@ -1206,7 +1262,8 @@ fn a_copy_left_aside_goes_when_a_link_takes_its_place() {
     let set_mode = |mode| std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o000);
     if std::fs::read(&aside).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     f.install(&[&font("My Sans", "Regular", 600)]);
     assert_eq!(f.store.available_files(SOURCE, "My Sans"), std::slice::from_ref(&copy));
@@ -1262,7 +1319,8 @@ fn a_copy_left_aside_stays_listed_when_the_same_file_takes_its_place() {
         let (held, mode, usual) = if unreadable { (aside.as_path(), 0o000, 0o644) } else { (aside.parent().unwrap(), 0o555, 0o755) };
         set_mode(held, mode);
         if unreadable && std::fs::read(&aside).is_ok() {
-            return; // Modes don't hold root back.
+            skip_as_root();
+            return;
         }
         // Changes to another family settle this one too.
         f.install(&[&font("Other Sans", "Regular", 500)]);
@@ -1298,7 +1356,8 @@ fn a_copy_left_aside_never_replaces_the_same_file_in_its_place() {
     set_mode(0o555);
     if std::fs::write(folder.join("probe"), b"").is_ok() {
         set_mode(0o755);
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     f.install(&[&font("Other Sans", "Regular", 500)]);
     // Another thread has no font values: the withdrawal unregistered the copy.
@@ -1328,7 +1387,8 @@ fn a_copy_left_aside_stays_listed_when_the_same_file_goes_again() {
     std::fs::copy(&copy, &aside).unwrap();
     std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&aside).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     f.install(&[&font("Other Sans", "Regular", 500)]);
     // Another thread has no font values: the withdrawal unregistered the copy.
@@ -1358,7 +1418,8 @@ fn an_active_copy_left_aside_goes_back_when_the_same_file_goes_again() {
     let set_mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(&aside, 0o000);
     if std::fs::read(&aside).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     f.install(&[&font("Other Sans", "Regular", 500)]);
     // Changes to another family settle this one too.
@@ -1473,7 +1534,8 @@ fn a_withdrawal_that_waits_for_a_copy_keeps_the_references() {
     let set_mode = |mode| std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o000);
     if std::fs::read(copy).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     // Changes to another family settle this one too.
     f.install(&[&font("Other Sans", "Regular", 500)]);
@@ -1495,7 +1557,8 @@ fn a_copy_a_withdrawal_left_stays_listed_until_it_can_be_read() {
     let set_mode = |mode| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o000);
     if std::fs::read(&copy).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     f.install(&[&font("My Sans", "Regular", 600)]);
     assert_eq!(f.store.available_files(SOURCE, "My Sans"), std::slice::from_ref(&copy));
@@ -1522,7 +1585,8 @@ fn a_copy_a_share_left_stays_listed_until_it_can_be_read() {
     let set_mode = |mode| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o000);
     if std::fs::read(&copy).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
 
     // Changes to another family settle this one too.
@@ -1539,8 +1603,14 @@ fn a_copy_a_share_left_stays_listed_until_it_can_be_read() {
     assert!(!copy.exists() && !f.store.is_available(SOURCE, "My Sans"));
 }
 
-/// Closes `folder`, so that nothing can tell whether a file is in it. `false` for root, which modes
-/// don't hold back.
+/// Says that a test needs a user whom file modes limit.
+#[cfg(unix)]
+fn skip_as_root() {
+    eprintln!("SKIPPED: file modes do not limit root");
+}
+
+/// Closes `folder`, so that nothing can tell whether a file is in it. `false`, and a line about it, for root,
+/// whom modes don't limit.
 #[cfg(unix)]
 fn close_folder(folder: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -1548,6 +1618,7 @@ fn close_folder(folder: &Path) -> bool {
     let closed = std::fs::read_dir(folder).is_err();
     if !closed {
         open_folder(folder);
+        skip_as_root();
     }
     closed
 }
@@ -2175,7 +2246,8 @@ fn an_earlier_copy_that_cant_be_read_doesnt_replace_a_deleted_copy() {
     std::fs::remove_file(&copy).unwrap();
     std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&aside).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
 
     f.install(&[&font("My Sans", "Regular", 500)]);
@@ -2215,7 +2287,8 @@ fn an_earlier_copy_that_cant_be_deleted_goes_at_a_later_change() {
     set_mode(0o555);
     if std::fs::write(folder.join("probe"), b"").is_ok() {
         set_mode(0o755);
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     // A change of another family saves the ledger, then one of this family lists its files anew.
     f.install(&[&font("My Sans", "Regular", 500)]);
@@ -2294,7 +2367,8 @@ fn a_withdrawal_the_ledger_cant_record_keeps_the_copies() {
     set_mode(0o555);
     if std::fs::write(elsewhere.join("probe"), b"").is_ok() {
         set_mode(0o755);
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     let withdrawn = f.store.withdraw(SOURCE, "My Sans");
     let removed = f.store.remove_family(SOURCE, "My Sans");
@@ -2322,7 +2396,8 @@ fn an_earlier_build_that_cant_be_read_stops_a_removal() {
     std::fs::write(&left, old_bytes).unwrap();
     std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&left).is_ok() {
-        return; // Modes don't hold root back.
+        skip_as_root();
+        return;
     }
     assert!(matches!(f.store.remove_family(SOURCE, "My Sans"), Err(Error::Io { .. })));
     // An update leaves it for later.
