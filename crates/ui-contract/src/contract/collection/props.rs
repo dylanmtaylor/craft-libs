@@ -26,7 +26,8 @@ pub enum DragSelection {
     SelectUnselected,
 }
 
-/// Which rows a drag carries, without changing Delete or stacking targets.
+/// Which rows a drag carries. The stacking keys act on the lead row, with the selection when it is part of it, and only
+/// [`Siblings`](Self::Siblings) narrows them too. Delete takes the rows it takes without a scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DragScope {
@@ -35,6 +36,9 @@ pub enum DragScope {
     Selection,
     /// Carries only the grabbed row.
     Grabbed,
+    /// Carries the selected rows that share the grabbed row's parent, for a tree whose moves stay within one group. A
+    /// stacking key moves the same rows of its row's group.
+    Siblings,
 }
 
 /// What a collection lets the user select.
@@ -214,10 +218,23 @@ pub enum SpaceAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeadSource {
-    /// A key: arrows, type-ahead, or the rows changing under the lead.
+    /// A key: arrows, type-ahead, or the rows changing under the lead ([`SettledLead`]).
     Keys,
     /// The pointer: a press or a hover.
     Pointer,
+}
+
+/// What a collection reports when the row of its lead leaves the source, no key had placed the lead on that row, and the
+/// lead goes to the row now in its place. A lead that a key had placed always reports this positional move. A move to the
+/// app's current item is silent regardless of how the lead was placed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettledLead {
+    /// `CollectionEvent::LeadMoved` by [`LeadSource::Keys`].
+    #[default]
+    Reported,
+    /// Nothing: for a list that previews or proposes the row its lead moves to.
+    Silent,
 }
 
 /// The pointer gesture that activates an item.
@@ -313,7 +330,7 @@ pub struct CollectionProps {
     pub reorder: Option<ReorderRule>,
     /// Whether an initial row drag selects an unselected grabbed row.
     pub drag_selection: DragSelection,
-    /// Which rows the row drag carries; other selection actions are unaffected.
+    /// Which rows the row drag carries ([`DragScope`]).
     pub drag_scope: DragScope,
     /// An optional host keyboard lead, containing an `Option<Key>`; absent, the collection retains its own lead.
     pub keyboard_lead: Option<Arc<dyn Any + Send + Sync>>,
@@ -359,10 +376,14 @@ pub struct CollectionProps {
     /// changes it, so a history list keeps its mark.
     pub allow_empty: bool,
     /// Escape on a focused collection that selects several items empties the selection. Off: the key stays with the
-    /// commands around the collection, as it does for a single selection.
+    /// commands around the collection, as it does for a single selection. In a popover, a flyout, a menu or a dialog
+    /// that Escape closes, the key closes that layer and the selection stays; a modeless dialog counts only when it
+    /// holds its edits until OK (`FocusPolicy::holds_edits`).
     pub escape_clears: bool,
     /// Where the lead starts.
     pub lead_on_open: LeadOnOpen,
+    /// What is reported when the row of a lead that no key had placed leaves the source.
+    pub settled_lead: SettledLead,
     /// What the pointer moving over the rows changes: the lead, and for some lists the selection too.
     pub hover_lead: HoverLead,
     /// The arrow keys select the row they move the lead to. Off: they move the lead only, and Space, Enter or a click
@@ -433,6 +454,10 @@ pub struct CollectionProps {
     /// Only a primary press picks an item: a secondary click asks for the item's menu and leaves the selection, and a
     /// middle press picks nothing. Off, every button's press picks the item under it.
     pub primary_picks: bool,
+    /// A secondary click moves the lead to the item whose menu it opens, so keys pressed afterwards act on that item. Off,
+    /// only a primary press moves the lead, so after a secondary or middle one they act from where it was. Meant for use
+    /// with `primary_picks`: without it such a press still picks its item, and the keys then act from another one.
+    pub menu_moves_lead: bool,
     /// Flip the direction of middle-button pan and auto-scroll.
     pub invert_middle: bool,
     /// The axis the rows overflow along. A collection owns the scroll along it, so it sits only in a scrolling body
@@ -476,7 +501,8 @@ pub struct CollectionProps {
     /// as the first row: room a drop past the first row lands in (a timeline's new track above its top video track).
     pub lead_room: bool,
     /// The scroll bar of a collection that scrolls its own rows is docked ([`ScrollBarKind::Docked`]): a wide bar in a
-    /// gutter that cuts the rows, as a timeline's zoom bar is.
+    /// gutter that cuts the rows, as a timeline's zoom bar is. Columns that run past the view, and the columns of a sheet
+    /// that run under the gutter, scroll sideways until the last one is clear of it.
     ///
     /// [`ScrollBarKind::Docked`]: crate::style::ScrollBarKind::Docked
     pub docked_bar: bool,
@@ -562,7 +588,7 @@ impl CollectionProps {
         self
     }
 
-    /// Chooses whether a drag carries the selection or just the grabbed row.
+    /// Chooses which rows a drag carries: the selection, the grabbed row, or the selected siblings of the grabbed row.
     #[must_use]
     pub const fn drag_scope(mut self, scope: DragScope) -> Self {
         self.drag_scope = scope;
@@ -602,6 +628,7 @@ impl CollectionProps {
             allow_empty: false,
             escape_clears: true,
             lead_on_open: LeadOnOpen::Selected,
+            settled_lead: SettledLead::Reported,
             hover_lead: HoverLead::Off,
             arrows_select: true,
             focus_on_press: true,
@@ -627,6 +654,7 @@ impl CollectionProps {
             notch: None,
             middle_button: MiddleButton::Pan,
             primary_picks: false,
+            menu_moves_lead: true,
             invert_middle: false,
             overflow: Axis::Y,
             pages: false,
@@ -849,7 +877,8 @@ impl CollectionProps {
     }
 
     /// Escape on a focused collection that selects several items empties the selection; off, the key stays with the
-    /// commands around it.
+    /// commands around it. In a popover, a flyout, a menu or a dialog that Escape closes, the key closes that layer and
+    /// the selection stays; a modeless dialog counts only when it holds its edits until OK (`FocusPolicy::holds_edits`).
     #[must_use]
     pub const fn escape_clears(mut self, on: bool) -> Self {
         self.escape_clears = on;
@@ -860,6 +889,13 @@ impl CollectionProps {
     #[must_use]
     pub const fn lead_on_open(mut self, at: LeadOnOpen) -> Self {
         self.lead_on_open = at;
+        self
+    }
+
+    /// What is reported when the row of a lead that no key had placed leaves the source.
+    #[must_use]
+    pub const fn settled_lead(mut self, report: SettledLead) -> Self {
+        self.settled_lead = report;
         self
     }
 
@@ -1007,6 +1043,14 @@ impl CollectionProps {
     #[must_use]
     pub const fn middle_button(mut self, button: MiddleButton) -> Self {
         self.middle_button = button;
+        self
+    }
+
+    /// Whether a secondary click moves the lead to the item whose menu it opens (see
+    /// [`CollectionProps::menu_moves_lead`]).
+    #[must_use]
+    pub const fn menu_moves_lead(mut self, on: bool) -> Self {
+        self.menu_moves_lead = on;
         self
     }
 

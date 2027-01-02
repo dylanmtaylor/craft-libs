@@ -1,17 +1,19 @@
 //! Viewport mounts: opening a mount's OS viewport and its close requests.
 
-use super::host::{monitors, scale_of};
-use super::native::{WindowAction, act, keep_borderless, native_of, restack, route_hit_test};
+use super::host::{WindowHost, monitors, scale_of};
+use super::native::{WindowAction, act, fill_corners, keep_borderless, native_of, restack, route_hit_test};
 use super::placement::{content_room, record_placement, saved_placement};
-use super::shell::{app_id, base_shell, os_of, refresh, shell_of, window_icon, window_info};
+use super::shell::{SeeThrough, app_id, base_shell, os_of, refresh, see_through, shell_of, window_icon, window_info};
 use super::spec::{AppState, Standing, WindowLevel, WindowSpec, frame_of_spec, owned_by_opener};
 use super::{FocusBack, Record, in_family, lies_over_desktop, modal_family, refuse_close_under_modal, shared};
 use crate::runtime::egui::viewports;
+use crate::runtime::focus::{KeyNeed, opener_takes_keys};
 use crate::runtime::frame::PerViewport;
 use craft_behavior::Monitor;
 use craft_behavior::placement::{Defaults, Placement, monitor_of, place};
 use craft_host::target::{Backend, Os, WindowChrome, WindowKind};
 use egui::{Context, Id, Pos2, Rect, Ui, Vec2, ViewportId};
+use smallvec::SmallVec;
 
 /// What a viewport mount asks for.
 pub(crate) struct ViewportOpen<'a> {
@@ -216,6 +218,7 @@ pub(crate) fn show_viewport(ctx: &Context, open: &ViewportOpen<'_>, mut body: im
             record.native = None;
             record.sink = None;
             record.searched = None;
+            record.rounded = None;
             (record.x11_owned, record.x11_search) = (None, craft_window::native::X11Search::default());
             record.opacity_yields_to_popup = false;
         }
@@ -284,6 +287,7 @@ pub(crate) fn show_viewport(ctx: &Context, open: &ViewportOpen<'_>, mut body: im
     if recreated && hidden && !PerViewport::<Record>::with(ctx, viewport, |record| std::mem::replace(&mut record.hidden, true)) {
         viewports::set_visible(ctx, viewport, false);
     }
+    crate::runtime::overlay::note_dialog_window(ctx, owner, viewport);
     let ran = viewports::show_immediate(ctx, viewport, builder, |ui| {
         let ctx = ui.ctx().clone();
         let facts = viewports::current(&ctx);
@@ -298,6 +302,9 @@ pub(crate) fn show_viewport(ctx: &Context, open: &ViewportOpen<'_>, mut body: im
             });
         }
         body(ui);
+        if spec.transparent && see_through(&ctx) == SeeThrough::Never {
+            fill_corners(&ctx, viewport);
+        }
         if chrome == WindowChrome::Integrated && os == Os::Windows {
             route_hit_test(&ctx, viewport);
             keep_borderless(&ctx, viewport);
@@ -1086,6 +1093,95 @@ pub(crate) fn place_popup(ctx: &Context, id: Id, rect: Rect) {
         act(ctx, viewport, WindowAction::SetInnerSize(rect.size()));
     }
     PerViewport::<Record>::with(ctx, viewport, |record| record.known = Some(rect));
+}
+
+/// The window the popup window `viewport` was opened from; `None` for any other window.
+pub(crate) fn popup_opener(ctx: &Context, viewport: ViewportId) -> Option<ViewportId> {
+    PerViewport::<Record>::with_existing(ctx, viewport, |record| record.popup_opener()).flatten()
+}
+
+/// Whether a popup window opened from `viewport`'s window, or from one of its popups, shows at the point `at` of that
+/// window. Such a popup lies over the window, whichever of them has the focus. One that does not show or passes the pointer
+/// to the windows behind it (a tooltip's) does not count ([`WindowHost::takes_pointer`]), nor does one without a reported
+/// place: a popup in its first pass, and every popup where the platform reports no window places (Wayland).
+pub(crate) fn under_popup(ctx: &Context, viewport: ViewportId, at: Pos2) -> bool {
+    // The open popup windows, each with the window it was opened from.
+    let mut popups: SmallVec<[(ViewportId, ViewportId); 4]> = SmallVec::new();
+    PerViewport::<Record>::each_viewport(ctx, |window, record| popups.extend(record.popup_opener().map(|opener| (window, opener))));
+    if popups.is_empty() {
+        return false;
+    }
+    let host = WindowHost::of(ctx);
+    let Some(point) = host.place(viewport).map(|place| place.to_desktop(at)) else { return false };
+    let opener_of = |window: ViewportId| popups.iter().find(|(popup, _)| *popup == window).map(|(_, opener)| *opener);
+    let opened_here =
+        |popup: ViewportId| std::iter::successors(opener_of(popup), |window| opener_of(*window)).take(popups.len()).any(|window| window == viewport);
+    let lies_there = |popup: ViewportId| host.place(popup).is_some_and(|place| place.inside(point).is_some());
+    popups.iter().any(|&(popup, _)| opened_here(popup) && lies_there(popup) && host.takes_pointer(popup))
+}
+
+/// Keeps the OS focus in the running viewport, the opener of the popup window of layer `id`, which opened without it: the
+/// popup window hands back the focus a press in it, or the window system, gave it, unless its layer needs the keys
+/// (`need`). It hands the focus back once for each time it gets the focus or a press, so a control the user moves to with
+/// the keyboard inside the popup keeps the keys, and once more when the focus goes from a text field in it to the list. A
+/// press that leaves the layer needing the keys brings its window the focus where the window system did not, and so does a
+/// text field in it that takes the focus (the search field of a list, as the list opens). Neither moves while a native
+/// dialog holds the input, the app is inactive, a modal blocks the opener or a minimized window hides it.
+///
+/// A window system can report the focus frames before the press that moved it, so the popup window keeps a focus it got
+/// without a press for [`super::FOCUS_PRESS_WAIT`]. While the focus is on its way between the two windows, a frame in
+/// which neither reports it does not make the app away for [`super::FOCUS_HANDOFF_WAIT`].
+pub(crate) fn keep_focus_in_opener(ctx: &Context, id: Id, need: KeyNeed) {
+    let opener = crate::runtime::egui::pass::current_viewport(ctx);
+    let viewport = viewports::viewport_id(id);
+    let has_focus = |window: ViewportId| {
+        PerViewport::<Record>::with_existing(ctx, window, |record| record.facts.is_some_and(|facts| facts.focus_reported)).unwrap_or(false)
+    };
+    let (at_opener, at_popup) = (has_focus(opener), has_focus(viewport));
+    let now = crate::runtime::egui::pass::now(ctx);
+    let due = now + super::FOCUS_HANDOFF_WAIT;
+    let takes = opener_takes_keys(ctx, need);
+    let unsettled = need == KeyNeed::Unsettled;
+    let (left, owes, wants) = PerViewport::<Record>::with(ctx, viewport, |record| {
+        let had_focus = std::mem::replace(&mut record.popup_had_focus, at_popup);
+        let left = (std::mem::replace(&mut record.opener_had_focus, at_opener) || had_focus) && !at_opener && !at_popup;
+        let before = std::mem::replace(&mut record.key_need, need);
+        let settled = before == KeyNeed::Unsettled && !unsettled;
+        let typed = before == KeyNeed::Typing && takes;
+        let asks = settled || (need == KeyNeed::Typing && before != KeyNeed::Typing);
+        record.wants_focus = (record.wants_focus || asks) && !at_popup && !takes && !unsettled;
+        let since =
+            if unsettled || settled || typed { Some(now) } else { record.owes_focus.or((!had_focus).then_some(now + super::FOCUS_PRESS_WAIT)) };
+        record.owes_focus = since.filter(|_| at_popup && (takes || unsettled));
+        (left, record.owes_focus.filter(|_| takes), record.wants_focus)
+    });
+    if left {
+        shared(ctx, |shared| {
+            shared.focus_opening.retain(|(popup, _, _)| *popup != viewport);
+            shared.focus_opening.push((viewport, due, false));
+        });
+    }
+    let to = match owes {
+        Some(at) if now < at => {
+            crate::runtime::egui::repaint::request_after(ctx, opener, at - now);
+            return;
+        }
+        Some(_) => opener,
+        None if wants && at_opener => viewport,
+        None => return,
+    };
+    if crate::runtime::frame::external_modal_open(ctx)
+        || reported_inactive(ctx)
+        || active_now(ctx) == Some(false)
+        || crate::runtime::overlay::modal_viewport(ctx, opener).is_some()
+        || minimized_with_owner(ctx, crate::runtime::egui::root::target(ctx, opener))
+    {
+        return;
+    }
+    if act(ctx, to, WindowAction::Focus) {
+        PerViewport::<Record>::with(ctx, viewport, |record| (record.owes_focus, record.wants_focus) = (None, false));
+        shared(ctx, |shared| shared.focus_handoff = Some((Some(to), due)));
+    }
 }
 
 /// Keeps the popup windows of each palette, and the windows shown from inside them, in front of the palette and in the

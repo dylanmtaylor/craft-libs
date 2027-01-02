@@ -26,6 +26,7 @@ use crate::chunk_container::ChunkContainer;
 use crate::configure::ValidationError;
 use crate::error::KrillaError;
 use crate::graphics::color::device_n::DeviceNSpace;
+use crate::graphics::color::separation::SeparationSpace;
 use crate::graphics::color::DEVICE_GRAY;
 use crate::graphics::color::{cmyk, luma, rgb, ColorSpace as PdfColorSpace, SpecialColorSpace};
 use crate::graphics::icc::{GenericICCProfile, ICCBasedColorSpace, ICCProfile};
@@ -63,7 +64,8 @@ pub enum ImageColorspace {
     Cmyk,
     /// The DeviceN color space that [`CustomImage::device_n_space`] returns: one sample per
     /// colorant, in the space's colorant order, 0 = no ink. Only for [`CustomImage`]; an ICC
-    /// profile is ignored.
+    /// profile is ignored. An image that returns a [`CustomImage::separation_space`] has one
+    /// sample per pixel in that Separation color space instead.
     DeviceN,
 }
 
@@ -248,8 +250,23 @@ pub trait CustomImage: Hash + Clone + Send + Sync + 'static {
     /// Return the color space of the image.
     fn color_space(&self) -> ImageColorspace;
     /// Return the DeviceN color space of the image. Required when [`Self::color_space`]
-    /// returns [`ImageColorspace::DeviceN`], ignored otherwise.
+    /// returns [`ImageColorspace::DeviceN`] and [`Self::separation_space`] returns `None`,
+    /// ignored otherwise.
     fn device_n_space(&self) -> Option<DeviceNSpace> {
+        None
+    }
+    /// Return the Separation color space of an image in the tints of one colorant: one sample
+    /// per pixel, 0 = no ink. Read only when [`Self::color_space`] returns
+    /// [`ImageColorspace::DeviceN`], and used in place of [`Self::device_n_space`]. Its tint
+    /// transform is an exponential function, which PDF/A allows, and its fallback color can be
+    /// RGB, gray or CMYK.
+    fn separation_space(&self) -> Option<SeparationSpace> {
+        None
+    }
+    /// Return whether viewers are asked to smooth the alpha channel, which is written as the
+    /// soft mask of the image. `None` uses the setting that [`Image::from_custom`] gets for the
+    /// image. Ignored for an image without an alpha channel.
+    fn interpolate_alpha(&self) -> Option<bool> {
         None
     }
 }
@@ -260,8 +277,8 @@ struct ImageMetadata {
     has_alpha: bool,
     bits_per_component: BitsPerComponent,
     icc: Option<GenericICCProfile>,
-    /// The space of an [`ImageColorspace::DeviceN`] image.
-    device_n: Option<DeviceNSpace>,
+    /// The DeviceN or Separation space of an [`ImageColorspace::DeviceN`] image.
+    inks: Option<SpecialColorSpace>,
 }
 
 impl ImageMetadata {
@@ -270,7 +287,11 @@ impl ImageMetadata {
             ImageColorspace::Luma => 1,
             ImageColorspace::Rgb => 3,
             ImageColorspace::Cmyk => 4,
-            ImageColorspace::DeviceN => self.device_n.as_ref().map_or(0, |s| s.colorants().len()),
+            ImageColorspace::DeviceN => match &self.inks {
+                Some(SpecialColorSpace::DeviceN(s)) => s.colorants().len(),
+                Some(SpecialColorSpace::Separation(_)) => 1,
+                None => 0,
+            },
         }
     }
 }
@@ -280,6 +301,14 @@ struct ImageRepr {
     metadata: ImageMetadata,
     sip: u128,
     interpolate: bool,
+    /// Whether the soft mask asks for smoothing. Without an alpha channel, the same as `interpolate`.
+    interpolate_alpha: bool,
+}
+
+/// The identity of an image in an encoded file. Images of the same file are written as one image
+/// only when their color profile and smoothing are the same too.
+fn encoded_hash(data: &[u8], metadata: &ImageMetadata, interpolate: bool) -> u128 {
+    (data.sip_hash(), metadata.icc.clone(), interpolate).sip_hash()
 }
 
 impl ImageRepr {
@@ -325,27 +354,29 @@ pub struct Image(Arc<ImageRepr>);
 impl Image {
     /// Create a new bitmap image from a `.png` file.
     pub fn from_png(data: Data, interpolate: bool) -> Result<Image, String> {
-        let hash = data.as_ref().sip_hash();
         let metadata = png_metadata(data.as_ref())?;
+        let hash = encoded_hash(data.as_ref(), &metadata, interpolate);
 
         Ok(Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || decode_png(data.as_ref())),
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha: interpolate,
         })))
     }
 
     /// Create a new bitmap image from a `.jpg` file.
     pub fn from_jpeg(data: Data, interpolate: bool) -> Result<Image, String> {
-        let hash = data.as_ref().sip_hash();
         let metadata = jpeg_metadata(data.as_ref())?;
+        let hash = encoded_hash(data.as_ref(), &metadata, interpolate);
 
         Ok(Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || decode_jpeg(data)),
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha: interpolate,
         })))
     }
 
@@ -356,30 +387,32 @@ impl Image {
         icc_profile: Option<Data>,
         interpolate: bool,
     ) -> Result<Image, String> {
-        let hash = data.as_ref().sip_hash();
         let mut metadata = jpeg_metadata(data.as_ref())?;
         let icc_profile =
             icc_profile.and_then(|d| get_icc_profile_type(d.as_ref(), metadata.color_space));
         metadata.icc = icc_profile;
+        let hash = encoded_hash(data.as_ref(), &metadata, interpolate);
 
         Ok(Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || decode_jpeg(data)),
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha: interpolate,
         })))
     }
 
     /// Create a new bitmap image from a `.gif` file.
     pub fn from_gif(data: Data, interpolate: bool) -> Result<Image, String> {
-        let hash = data.as_ref().sip_hash();
         let metadata = gif_metadata(data.as_ref())?;
+        let hash = encoded_hash(data.as_ref(), &metadata, interpolate);
 
         Ok(Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || decode_gif(data)),
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha: interpolate,
         })))
     }
 
@@ -387,14 +420,15 @@ impl Image {
     ///
     /// Returns `None` if krilla was unable to parse the file.
     pub fn from_webp(data: Data, interpolate: bool) -> Result<Image, String> {
-        let hash = data.as_ref().sip_hash();
         let metadata = webp_metadata(data.as_ref())?;
+        let hash = encoded_hash(data.as_ref(), &metadata, interpolate);
 
         Ok(Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || decode_webp(data)),
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha: interpolate,
         })))
     }
 
@@ -403,7 +437,11 @@ impl Image {
     /// Returns an error if the dimensions of the image and the length of the
     /// data don't match.
     pub fn from_custom<T: CustomImage>(image: T, interpolate: bool) -> Result<Image, String> {
-        let hash = (image.clone(), interpolate).sip_hash();
+        let interpolate_alpha = image
+            .alpha_channel()
+            .and_then(|_| image.interpolate_alpha())
+            .unwrap_or(interpolate);
+        let hash = (image.clone(), interpolate, interpolate_alpha).sip_hash();
         let mut metadata = ImageMetadata {
             size: image.size(),
             color_space: image.color_space(),
@@ -412,14 +450,17 @@ impl Image {
             icc: image
                 .icc_profile()
                 .and_then(|d| get_icc_profile_type(d, image.color_space())),
-            device_n: None,
+            inks: None,
         };
         if metadata.color_space == ImageColorspace::DeviceN {
-            metadata.device_n = Some(
-                image
-                    .device_n_space()
-                    .ok_or("DeviceN image without a DeviceN space")?,
-            );
+            metadata.inks = Some(match image.separation_space() {
+                Some(space) => SpecialColorSpace::Separation(space),
+                None => SpecialColorSpace::DeviceN(
+                    image
+                        .device_n_space()
+                        .ok_or("DeviceN image without a DeviceN space")?,
+                ),
+            });
         }
 
         // Checked: 32 DeviceN components at 16 bits overflow `u32` at about 67 megapixels.
@@ -464,19 +505,20 @@ impl Image {
             metadata,
             sip: hash,
             interpolate,
+            interpolate_alpha,
         })))
     }
 
     /// Create a new RGB image from raw RGBA pixels.
     pub fn from_rgba8(data: Vec<u8>, width: u32, height: u32) -> Self {
-        let hash = data.sip_hash();
+        let hash = (data.as_slice().sip_hash(), width, height).sip_hash();
         let metadata = ImageMetadata {
             has_alpha: true,
             size: (width, height),
             bits_per_component: BitsPerComponent::Eight,
             color_space: ImageColorspace::Rgb,
             icc: None,
-            device_n: None,
+            inks: None,
         };
 
         Self(Arc::new(ImageRepr {
@@ -493,6 +535,7 @@ impl Image {
             metadata,
             sip: hash,
             interpolate: false,
+            interpolate_alpha: false,
         }))
     }
 
@@ -548,7 +591,7 @@ impl Image {
             }
         });
 
-        if self.0.interpolate {
+        if self.0.interpolate || self.0.interpolate_alpha {
             sc.register_validation_error(ValidationError::ImageInterpolation(sc.location));
         }
 
@@ -569,10 +612,8 @@ impl Image {
                     }
                     Some(cs) => cs.into(),
                 },
-                ImageColorspace::DeviceN => match &self.0.metadata.device_n {
-                    Some(space) => {
-                        PdfColorSpace::Special(SpecialColorSpace::DeviceN(space.clone()))
-                    }
+                ImageColorspace::DeviceN => match &self.0.metadata.inks {
+                    Some(space) => PdfColorSpace::Special(space.clone()),
                     // `from_custom` refuses a DeviceN image without a space.
                     None => luma::color_space(sc.serialize_settings().no_device_cs).into(),
                 },
@@ -616,7 +657,7 @@ impl Image {
                         DEVICE_GRAY.to_pdf_name(),
                     );
 
-                    if self.0.interpolate {
+                    if self.0.interpolate_alpha {
                         s_mask.interpolate(true);
                     }
 
@@ -723,7 +764,7 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         bits_per_component,
         color_space: image_color_space,
         icc,
-        device_n: None,
+        inks: None,
     })
 }
 
@@ -803,7 +844,7 @@ fn jpeg_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         bits_per_component: BitsPerComponent::Eight,
         color_space: image_color_space,
         icc,
-        device_n: None,
+        inks: None,
     })
 }
 
@@ -869,7 +910,7 @@ fn gif_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         size: (size.width as u32, size.height as u32),
         color_space: ImageColorspace::Rgb,
         icc: None,
-        device_n: None,
+        inks: None,
     })
 }
 
@@ -889,7 +930,7 @@ fn webp_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         size,
         color_space,
         icc,
-        device_n: None,
+        inks: None,
     })
 }
 

@@ -15,7 +15,7 @@ use crate::contract::overlay::{Popup, Trigger};
 use crate::contract::{
     Access, Bind, BindMut, BodyCx, CollectionEvent, Common, Component, Cx, Edit as _, EditResponse, Entry, Focus as _, InBar, LeadOnOpen, LeadSource,
     MeasureCx, Name, Numeric, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, PopupHandle, PopupKind, Props as _, Remember as _,
-    Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WordSetCx as _, lead_position, step_stop, step_stops,
+    Role, SettledLead, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WordSetCx as _, lead_position, step_stop, step_stops,
 };
 use crate::display::{Divider, Shade, Text};
 use crate::layout_components::Row;
@@ -50,21 +50,24 @@ const OPEN_KEY: Chord = Chord::plain(Key::F4);
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 #[non_exhaustive]
 pub struct SelectStyle {
+    /// The surface: fill, border and corners.
     #[style(surface)]
-    surface: SurfaceLook,
-    /// No padding of its own: the face carries the field's. A quiet or caption select that is not a number cell is at least
-    /// `size.length.short` wide where it takes its own width, and narrows to its least face only where a row shrinks it.
+    pub surface: SurfaceLook,
+    /// No padding of its own: the face, which fills the box, carries the field's (`SelectFaceStyle::metrics`). A quiet
+    /// or caption select that is not a number cell is at least `size.length.short` wide where it takes its own width, and
+    /// narrows to its least face only where a row shrinks it.
     #[style(metrics)]
-    metrics: Metrics,
-    /// The face's text.
+    pub metrics: Metrics,
+    /// The face's text: its ink, and with `SelectFaceStyle::text` its role, case, weight and size, whose factors multiply. A
+    /// fitted box is at most a field's length wide, and a longer text elides.
     #[style(text)]
-    text: TextLook,
-    /// The face's placeholder text.
+    pub text: TextLook,
+    /// The face's placeholder text, as `text` with `SelectFaceStyle::placeholder`.
     #[style(text)]
-    muted: TextLook,
+    pub muted: TextLook,
     /// The width the box takes whatever its faces ask: the size role of [`box_width`](Select::box_width), else one
     /// number cell at the control's size (`size.length.number`) for a [`number_cell`](Select::number_cell) box.
-    exact: Option<f32>,
+    pub exact: Option<f32>,
 }
 
 /// How a select's closed box looks and how wide it is.
@@ -434,15 +437,21 @@ impl<'a, T: Value + 'static> Select<'a, T> {
         self.look.fits_pick() || fits(sizing, in_bar)
     }
 
-    /// The face of `text`, with the room before it of the face icon, else of the entry's own `icon`, and of the picture,
-    /// or the picture alone, when the select has a picture.
-    fn sized_face(&self, text: Label, icon: Option<IconSpec<'static>>, picture: bool, fit: bool) -> SelectFace<'static> {
-        let face = self.marked(SelectFace::new(text).fit(fit).role(self.look.role()));
+    /// The face of `text` in the look `style` gives it, a `pick`'s or a placeholder's.
+    fn text_face<'f>(&self, text: Label, pick: bool, fit: bool, style: &SelectStyle) -> SelectFace<'f> {
+        let face = SelectFace::new(text).fit(fit);
+        self.marked(if pick { face.set_in(&style.text) } else { face.set_in(&style.muted).placeholder() })
+    }
+
+    /// The face of `text`, a `pick` or a placeholder, with the room before it of the face icon, else of the entry's own
+    /// `icon`, and a pick's with the picture's or as the picture alone when the select has a picture.
+    fn sized_face(&self, text: Label, icon: Option<IconSpec<'static>>, pick: bool, fit: bool, style: &SelectStyle) -> SelectFace<'static> {
+        let face = self.text_face(text, pick, fit, style);
         let face = match self.face_icon.clone().or(icon) {
             Some(icon) => face.leading(icon),
             None => face,
         };
-        if self.picture.is_some() && picture { face.thumb(self.picture_aspect, |_, _| {}).name(!self.picture_only) } else { face }
+        if self.picture.is_some() && pick { face.thumb(self.picture_aspect, |_, _| {}).name(!self.picture_only) } else { face }
     }
 
     /// `face` with the glyph in place of its chevron: the mark of a [`SelectLook::Mark`] select.
@@ -591,11 +600,11 @@ impl<T: Value + 'static> Component for Select<'_, T> {
     /// so the field keeps its size whichever is shown; a quiet select's face as it shows now, which the style's metrics
     /// floor; the exact width of [`box_width`](Select::box_width) or
     /// [`number_cell`](Select::number_cell). The widest face is kept across passes while
-    /// the faces' texts and pictures stay the same, and which of them have icons (`MeasureCx::kept`).
+    /// the faces' texts, looks and pictures stay the same, and which of them have icons (`MeasureCx::kept`).
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
         let mixed = self.mixed_word(&cx.words::<PickerWords>());
         let fit = self.fits(cx.resolved.sizing(), cx.env.get::<InBar>().0);
-        let face = |(text, icon, picture): (Label, Option<IconSpec<'static>>, bool)| cx.face(self.sized_face(text, icon, picture, fit));
+        let face = |(text, icon, pick): (Label, Option<IconSpec<'static>>, bool)| cx.face(self.sized_face(text, icon, pick, fit, cx.style));
         let size = if self.look.fits_pick() {
             let (text, muted) = self.shown(cx.value(), &mixed);
             let icon = self.position(cx.value()).and_then(|at| self.entries[at].icon_spec()).cloned();
@@ -606,11 +615,11 @@ impl<T: Value + 'static> Component for Select<'_, T> {
             let entries = self.entries.iter().filter(|entry| entry.is_item()).map(|entry| (entry.face_label(), icon(entry), true));
             let (unlisted, muted) = self.unlisted_face();
             let texts = entries.chain(unlisted.map(|text| (text, None, !muted))).chain(std::iter::once((&mixed, None, false)));
-            let faces: Vec<(Label, Option<IconSpec<'static>>, bool)> =
-                texts.map(|(text, icon, picture)| (cx.env.resolve(text), icon, picture)).collect();
+            let faces: Vec<(Label, Option<IconSpec<'static>>, bool)> = texts.map(|(text, icon, pick)| (cx.env.resolve(text), icon, pick)).collect();
             let picture = self.picture.is_some().then(|| (self.picture_only, self.picture_aspect.of(1.0).to_bits()));
-            let texts = faces.iter().map(|(text, icon, picture)| (text.as_str(), icon.is_some(), *picture)).collect::<Vec<_>>();
-            let key = (texts, fit, picture, self.face_icon.is_some());
+            let looks = [&cx.style.text, &cx.style.muted].map(TextLook::layout_key);
+            let texts = faces.iter().map(|(text, icon, pick)| (text.as_str(), icon.is_some(), *pick)).collect::<Vec<_>>();
+            let key = (texts, looks, fit, picture, self.face_icon.is_some());
             cx.kept(key, || faces.iter().cloned().map(face).fold(Vec2::ZERO, Vec2::max))
         };
         Vec2::new(cx.style.exact.unwrap_or(size.x), size.y)
@@ -812,11 +821,16 @@ impl<T: Value + 'static> Component for Select<'_, T> {
             let selection = held.filter(|_| query.trim().is_empty()).map_or_else(Selection::default, Selection::single);
             // While a query narrows the list the lead starts nowhere, so Down lands on the first match and Enter picks it.
             let lead = if query.trim().is_empty() { LeadOnOpen::First } else { LeadOnOpen::Selected };
+            // With the preview on, the entry the lead comes to is proposed however the lead came there, as Enter picks it.
+            // A proposed entry that left the list, such as one the wheel reached, gives way to the one in its place.
+            let proposing = matches!(cx.gesture(), Some(GesturePhase::Begin | GesturePhase::Update));
+            let settled = if self.preview || (proposing && held.is_none()) { SettledLead::Reported } else { SettledLead::Silent };
             let options = List::options(name.clone())
                 .id(list)
                 .tree_leaves(TreeLeaves::NoDisclosure)
                 .empty(words.no_matches.clone())
                 .selection(Bind::given(selection))
+                .settled_lead(settled)
                 .lead_on_open(lead);
             // Under command rows as wide as the list's widest row, each option spans the list too, its pick filling
             // the row (a workspace menu's longest command is wider than its names).
@@ -926,7 +940,7 @@ impl<T: Value + 'static> Component for Select<'_, T> {
         let mixed = self.mixed_word(&cx.words::<PickerWords>());
         let (text, muted) = self.shown(cx.value(), &mixed);
         let text = text.map_or(Label::Empty, |text| cx.env.resolve(text));
-        let mut face = self.marked(SelectFace::new(text).fit(self.fits(cx.resolved.sizing(), cx.env.get::<InBar>().0)).role(self.look.role()));
+        let mut face = self.text_face(text, !muted, self.fits(cx.resolved.sizing(), cx.env.get::<InBar>().0), cx.style);
         if let Some(icon) = self.face_icon.as_ref().or_else(|| held.and_then(|at| self.entries[at].icon_spec())) {
             face = face.leading(icon.clone());
         }
@@ -934,7 +948,7 @@ impl<T: Value + 'static> Component for Select<'_, T> {
         if let (Some(picture), Some(value)) = (self.picture.as_ref(), pictured) {
             face = face.thumb(self.picture_aspect, move |cx, rect| picture.paint(value, cx, rect)).name(!self.picture_only);
         }
-        ui.face(FACE, if muted { face.placeholder() } else { face });
+        ui.face(FACE, face);
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> EditResponse<T> {

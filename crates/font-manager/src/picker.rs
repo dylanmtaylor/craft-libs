@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use craft_behavior::nav::{StepResult, ValueAxes, ValueSteps, wheel_step};
 use craft_behavior::{CancelReason, Codec, EditEvent, IconId, Mixed, NotAValue, PartKey, Sense, Value};
-use craft_behavior::{HitLevel, HitPriority, NavMove, Preview, WheelPhase};
+use craft_behavior::{GesturePhase, HitLevel, HitPriority, NavMove, Preview, WheelPhase};
 use craft_font_catalog::Catalog;
 use craft_host::Section;
 use craft_theme::Srgba;
-use craft_ui::buttons::{ControlPlace, IconButton};
+use craft_ui::buttons::{ControlPlace, IconButton, IconButtonStyle};
 use craft_ui::contract::{
     Bind, Common, Component, Cx, Edit as _, EditResponse, Focus as _, InBar, Input, MeasureCx, Outcome, OverlayUi, Overlays as _, PaintUi, PartsCx,
     Pointer as _, Props as _, Remember as _, Role, SaveKey, Styled as _, WordSetCx as _, step_stop,
@@ -36,14 +36,15 @@ use craft_ui::runtime::env::{EnvView, Label, Word};
 use craft_ui::runtime::memory::StageAccess;
 use craft_ui::runtime::overlay::CloseReason;
 use craft_ui::style::{ComponentStyle, Metrics, Stateful, States, StyleColor, StyleCx, SurfaceKind, SurfaceLook};
-use craft_ui::text::{Adornment, FieldStyle, place, reserve};
+use craft_ui::text::{Adornment, FieldStyle, adorned_height, place, reserve};
 use egui::{Rect, Response, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::missing::MissingFontsWords;
 use crate::panel::browse::SCAN_POLL_SECONDS;
+pub use banner::FontPreviewBannerStyle;
 pub use rank::FamilyInfos;
-use rank::{Info, shown_name};
+use rank::{Info, NameLanguage, shown_name};
 #[doc(hidden)]
 #[cfg(feature = "screen-testing")]
 pub use rank::{rankings, replaced_reads_hold, table_reads};
@@ -648,7 +649,9 @@ pub const SIMILAR_COUNT: usize = 30;
 pub struct FontPickerSettings {
     /// Starred families, in star order.
     pub favorites: Vec<String>,
-    /// Most recent first, at most [`FontPickerSettings::recent_limit`].
+    /// Most recent first, at most [`FontPickerSettings::recent_limit`]. Steps of a closed field that follow one another
+    /// ([`FontPick::Step`]) add one family, the last one they picked, and none when they end on a host row. When something
+    /// else changes this list between two steps, the family of the earlier step stays.
     pub recent: Vec<String>,
     /// How many recent families the list shows (Photoshop: Number of Recent Fonts to Display, 10).
     pub recent_limit: usize,
@@ -878,6 +881,23 @@ pub enum HostFontKind {
     Notice,
 }
 
+/// How a family or a host row of a [`FontPicker`] was picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FontPick {
+    /// A row of the open list: a click on it, or Enter or Tab on it while no name is typed. While text is typed, Enter or
+    /// Tab picks the row of the host, or with [`FontPicker::search_styles`] the row of a style. There, the whole name of
+    /// the style's family, also as the list shows it, counts as [`Typed`](Self::Typed) until an arrow key is pressed.
+    Row,
+    /// A typed name, also when Enter or Tab commits it on the row the list found for it.
+    Typed,
+    /// A step of the closed field with an arrow key or the wheel. A wheel gesture picks a family when it ends, and a host
+    /// row as soon as it reaches one. Steps that follow one another are one run. It goes on while the field keeps the
+    /// focus, or without the focus while the pointer stays over the field. Another family or a host row that the host sets
+    /// ends it, and so does a pick from the list or by name.
+    Step,
+}
+
 /// What a [`FontPicker`] reports.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -892,8 +912,11 @@ pub struct FontPickerOutput {
     /// The family the pointer or the keyboard has rested on, for the host to fetch it when it is served.
     pub rested: Option<String>,
     /// A family was picked: Enter or a click on a row, Enter on the exact typed name, or the wheel or arrows on the
-    /// closed field. The picker has already noted it as recent.
+    /// closed field. The picker has already recorded it in [the recent families](FontPickerSettings::recent).
     pub picked: Option<String>,
+    /// How `picked` or `host_picked` was picked; `None` in a pass that reports neither, and for a family that a reset of
+    /// the binding put back.
+    pub picked_by: Option<FontPick>,
     /// What this pass did to the live preview of the selected text: the family under the pointer or the keyboard row
     /// of the open list (Photoshop previews on hover). It ends when the pointer leaves the rows, the list closes
     /// (Escape, a press outside) or a row is picked. The field's value and text stay.
@@ -956,12 +979,6 @@ struct FamilyCodec {
     host: Option<String>,
 }
 
-impl FamilyCodec {
-    fn shown(&self, family: &str, info: &Info) -> String {
-        shown_name(info, family, &self.language, false)
-    }
-}
-
 impl Codec for FamilyCodec {
     type Value = String;
 
@@ -969,15 +986,17 @@ impl Codec for FamilyCodec {
         if let Some(name) = &self.host {
             return name.clone();
         }
-        self.infos.families.get(family).map_or_else(|| family.clone(), |info| self.shown(family, info))
+        let language = NameLanguage::new(&self.language);
+        self.infos.families.get(family).map_or_else(|| family.clone(), |info| shown_name(info, family, &language, false))
     }
 
     /// A family whose name, shown or in the catalog, is the text apart from case; for a `free` codec, else the
     /// trimmed text when it is not empty.
     fn parse(&self, text: &str, _: &String) -> Result<String, NotAValue> {
         let wanted = text.trim().to_lowercase();
+        let language = NameLanguage::new(&self.language);
         let named = |(family, info): (&String, &Info)| {
-            (family.to_lowercase() == wanted || self.shown(family, info).to_lowercase() == wanted).then(|| family.clone())
+            (family.to_lowercase() == wanted || shown_name(info, family, &language, false).to_lowercase() == wanted).then(|| family.clone())
         };
         match self.infos.families.iter().find_map(named) {
             Some(family) => Ok(family),
@@ -1019,8 +1038,12 @@ struct Typing {
     lead: Option<String>,
     /// The style of the style row the lead previews; `None` on a family row.
     lead_style: Option<String>,
-    /// The lead's family was proposed by the pointer, so it ends when the pointer leaves the rows.
-    lead_by_pointer: bool,
+    /// The row on which the pointer proposed the lead's family, so its preview ends when the pointer leaves the rows or the
+    /// row leaves the list. `None` for a family that the keys led.
+    lead_row: Option<rows::SlotKey>,
+    /// The row under the pointer whose preview waits to be reported as rested, and the time in seconds at which the wait
+    /// ends.
+    rest_wait: Option<(rows::SlotKey, f64)>,
     /// The family of the last family row the lead moved to while the list is open, kept after its preview ends: the
     /// family row the pointer last hovered or the keys last reached, which Show Similar Fonts takes as its reference.
     /// A host or action row leaves it on the earlier family.
@@ -1048,7 +1071,11 @@ struct Typing {
     properties_open: bool,
     expanded: Arc<Vec<String>>,
     rested: HashSet<String>,
+    /// The field had the focus in its last update.
     focused: bool,
+    /// Counts up in each pass in which the focus came to the field or left it, and in each in which the field had neither
+    /// the focus nor the pointer over it. Steps with the same count can be one run.
+    stay: u32,
     /// The closed field's arrow and wheel input that waits to replay in a later pass, at most [`MAX_QUEUED_INPUTS`] and
     /// one wheel end without steps after them. While the filtered order waits on font reads, it holds the input of every
     /// pass until the reads finish.
@@ -1063,10 +1090,31 @@ struct Typing {
     /// The last wheel share the closed field took is one of a gesture that goes on. `steps` does not tell: parts of a
     /// notch and the input past a full queue are not in it.
     wheel_running: bool,
+    /// The count [`Self::stay`] from the pass whose input made the last step: an arrow key that moved, or the first notch
+    /// of a gesture that moved.
+    step_stay: u32,
+    /// The run of steps that the next step of the closed field goes on with.
+    step_run: Option<StepRun>,
     /// The open list waited on font information in the last pass, so its loading and its result are announced once.
     loading: bool,
     /// The face whose unavailable preview the open list's banner announced last, so it is announced once.
     unavailable: Option<String>,
+}
+
+/// Steps of the closed field that follow one another, and the recent families around them.
+#[derive(Clone)]
+struct StepRun {
+    /// The family the last step picked.
+    family: String,
+    /// The family in the binding and the host's row, as the last step left them or as the host has given them since. A
+    /// host that writes its value itself gives the family from before the step until it has taken the step's.
+    given: (Option<String>, Option<String>),
+    /// The recent families from before the first step.
+    before: Vec<String>,
+    /// The recent families the last step left.
+    after: Vec<String>,
+    /// The last step's [`Typing::step_stay`].
+    stay: u32,
 }
 
 /// What last moved the highlight of a style search off the first result, where every search starts.
@@ -1092,6 +1140,8 @@ struct ClosedInput {
     wheel_along: Option<(WheelPhase, f64)>,
     wheel_ended: bool,
     replay_alone: bool,
+    /// The field's [`Typing::stay`] in the pass of the input.
+    stay: u32,
 }
 
 /// Keeps `inputs` for the closed field to replay in the next pass, and asks for that pass now.
@@ -1171,7 +1221,7 @@ fn queue_input(inputs: &mut Vec<ClosedInput>, input: ClosedInput) {
             inputs.push(input);
         }
     } else if inputs.len() == MAX_QUEUED_INPUTS && (*wheel_ended || matches!(wheel_along, Some((WheelPhase::Start, _)))) {
-        inputs.push(ClosedInput { moves: Vec::new(), wheel_along: None, wheel_ended: true, replay_alone: false });
+        inputs.push(ClosedInput { moves: Vec::new(), wheel_along: None, wheel_ended: true, replay_alone: false, stay: input.stay });
     }
 }
 
@@ -1269,7 +1319,8 @@ pub trait FontPickerStore {
 /// click on a row picks it, Enter on a typed name that is a family picks that family, Escape closes the list and
 /// restores the field, and Tab picks the keyboard row and moves on. While an input method composes, Enter, Escape
 /// and the arrows are the composition's. On the closed, focused field the arrows and the wheel step to the previous
-/// or next family in list order and pick it. The list is the field's own popup: filter toggles above, the class
+/// or next family in list order and pick it; of a run of steps, the recent families keep the last one only. The list is
+/// the field's own popup: filter toggles above, the class
 /// column at the reading start and the families beside it. Host groups (`host`) list above the families: a face or
 /// action row is reported as `host_picked` and writes no family, and a notice row is disabled text.
 #[derive(craft_ui::contract::Component, craft_ui::contract::Props)]
@@ -1289,6 +1340,9 @@ pub struct FontPicker<'a> {
     #[prop]
     store: Option<&'a dyn FontPickerStore>,
     picked: Option<String>,
+    /// How the list, an arrow key or a step onto a host row picked. `finish` reads it from the edit for a typed name and
+    /// for the family of a wheel gesture.
+    picked_by: Option<FontPick>,
     picked_style: Option<String>,
     rested: Option<String>,
     preview: Preview<String>,
@@ -1405,6 +1459,7 @@ impl<'a> FontPicker<'a> {
             filters: None,
             store: None,
             picked: None,
+            picked_by: None,
             picked_style: None,
             rested: None,
             preview: Preview::Unchanged,
@@ -1549,6 +1604,66 @@ impl<'a> FontPicker<'a> {
         (0..steps).fold(from, |stop, _| step(stop, along < 0.0))
     }
 
+    /// Notes the family `picked` in this pass as recent. A step that goes on `from` the family of the step before it, with
+    /// the same [`Typing::step_stay`], takes that family's place in the recent families. Where such a step reached a host
+    /// row, which is no family, the run's family leaves them. A host row that a wheel run reaches on its way changes
+    /// nothing, since the family that the run commits goes on with the run of steps. A pick from the list or by name ends
+    /// the run of steps.
+    fn note_pick(&mut self, cx: &mut Cx<'_, Self>, picked: Option<&String>, by: Option<FontPick>, from: Option<&String>) {
+        let stepped = by == Some(FontPick::Step);
+        if stepped && picked.is_none() && cx.in_wheel_run() {
+            return;
+        }
+        let typing = cx.memory::<Typing>();
+        let (run, stay) = (typing.step_run.take(), typing.step_stay);
+        let Some(mut settings) = self.read_settings(cx) else { return };
+        let noted = settings.recent.clone();
+        if stepped
+            && let Some(run) = run
+            && run.after == noted
+            && run.stay == stay
+            && from == Some(&run.family)
+        {
+            settings.recent = run.before;
+            // The host can have lowered the limit during the run.
+            settings.recent.truncate(settings.recent_limit);
+        }
+        if let Some(family) = picked {
+            let before = stepped.then(|| settings.recent.clone());
+            settings.note_recent(family);
+            let given = (read_bind(&mut self.family, cx), self.current_host.clone());
+            cx.memory::<Typing>().step_run =
+                before.map(|before| StepRun { family: family.clone(), given, before, after: settings.recent.clone(), stay });
+        }
+        if settings.recent != noted {
+            self.write_settings(cx, settings, "Recent font");
+        }
+    }
+
+    /// Ends the run of steps when the host gives the field another family or a host row. It reads the selection before the
+    /// pass's own steps change it.
+    fn follow_step_run(&self, cx: &mut Cx<'_, Self>) {
+        if cx.memory::<Typing>().step_run.is_none() {
+            return;
+        }
+        // While a wheel gesture is open, the field holds the family it proposes, also in the pass that commits the gesture
+        // before `update` (Escape in a dialog that keeps the typing). Only the host's row is the host's then.
+        let proposing = cx.in_wheel_run() || cx.gesture() == Some(GesturePhase::Commit);
+        let given = (cx.value().cloned(), self.current_host.clone());
+        let typing = cx.memory::<Typing>();
+        if let Some(run) = typing.step_run.as_mut() {
+            let same_row = given.1.is_none() || given.1 == run.given.1;
+            run.given.1 = given.1;
+            let same_family = proposing || given.0 == run.given.0 || given.0.as_ref() == Some(&run.family);
+            if !proposing {
+                run.given.0 = given.0;
+            }
+            if !(same_family && same_row) {
+                typing.step_run = None;
+            }
+        }
+    }
+
     /// Applies the closed field's step onto `all[at]`: a host row is reported as `host_picked`; a family clears it and
     /// is written, by the wheel's run when `phase` is given, otherwise as the pick. Arrows that end where they started
     /// (`start`) apply nothing, and so does a wheel step that ends there while no wheel run is open. True when it
@@ -1559,7 +1674,13 @@ impl<'a> FontPicker<'a> {
             return false;
         }
         match (all.get(at), phase) {
-            (Some(Stop::Host(key)), _) => self.host_picked = Some(key.clone()),
+            (Some(Stop::Host(key)), _) => {
+                self.host_picked = Some(key.clone());
+                self.picked_by = Some(FontPick::Step);
+                if let Some(run) = cx.memory::<Typing>().step_run.as_mut() {
+                    run.given.1 = Some(key.clone());
+                }
+            }
             (Some(Stop::Family(family)), Some(phase)) => {
                 self.host_picked = None;
                 cx.wheel_run(phase, Some(family.clone()));
@@ -1567,6 +1688,7 @@ impl<'a> FontPicker<'a> {
             (Some(Stop::Family(family)), None) => {
                 self.host_picked = None;
                 self.picked = Some(family.clone());
+                self.picked_by = Some(FontPick::Step);
                 cx.set(family.clone());
             }
             (None, _) => return false,
@@ -1587,11 +1709,12 @@ impl<'a> FontPicker<'a> {
         // The stop the last wheel end applied, `None` when it committed the open run's proposal.
         let mut ended = None;
         let mut wheel_replays_alone = false;
+        let mut wheel_moved = false;
         let mut start = current;
         // A lone input (this pass's) replays as it comes: a new gesture's start commits a run that is still open.
         let queued = inputs.len() > 1;
         let mut inputs = inputs.into_iter();
-        while let Some(ClosedInput { moves, wheel_along, wheel_ended, replay_alone }) = inputs.next() {
+        while let Some(ClosedInput { moves, wheel_along, wheel_ended, replay_alone, stay }) = inputs.next() {
             // While a run from an earlier pass is open, the run's own ticks and end replay into it. Arrow moves or a
             // new gesture end the run here, in a queue or in a lone input, and they and the inputs after them replay in
             // the next pass, so the run's pick is reported on its own; arrows that cannot move leave it open. Once a
@@ -1606,7 +1729,7 @@ impl<'a> FontPicker<'a> {
                 cx.wheel_run(WheelPhase::End, None);
                 deferred_origin(cx, self.current_host.as_ref(), all, last.take());
                 cx.memory::<Typing>().steps_origin_family = true;
-                defer_inputs(cx, std::iter::once(ClosedInput { moves, wheel_along, wheel_ended, replay_alone }).chain(inputs).collect());
+                defer_inputs(cx, std::iter::once(ClosedInput { moves, wheel_along, wheel_ended, replay_alone, stay }).chain(inputs).collect());
                 return true;
             }
             // A new gesture that begins in the pass the last one ended commits that gesture's stop, and this input
@@ -1622,8 +1745,11 @@ impl<'a> FontPicker<'a> {
             {
                 cx.wheel_run(WheelPhase::End, None);
                 deferred_origin(cx, self.current_host.as_ref(), all, committed);
-                defer_inputs(cx, std::iter::once(ClosedInput { moves, wheel_along, wheel_ended, replay_alone }).chain(inputs).collect());
+                defer_inputs(cx, std::iter::once(ClosedInput { moves, wheel_along, wheel_ended, replay_alone, stay }).chain(inputs).collect());
                 return true;
+            }
+            if arrows_move {
+                cx.memory::<Typing>().step_stay = stay;
             }
             if !moves.is_empty() {
                 let here = current;
@@ -1652,15 +1778,14 @@ impl<'a> FontPicker<'a> {
                     && self.apply_stop(cx, all, start, last)
                 {
                     deferred_origin(cx, self.current_host.as_ref(), all, last);
-                    defer_inputs(
-                        cx,
-                        std::iter::once(ClosedInput { moves: Vec::new(), wheel_along, wheel_ended, replay_alone: true }).chain(inputs).collect(),
-                    );
+                    let wheel = ClosedInput { moves: Vec::new(), wheel_along, wheel_ended, replay_alone: true, stay };
+                    defer_inputs(cx, std::iter::once(wheel).chain(inputs).collect());
                     return true;
                 }
             }
             // The wheel steps one stop a line down for a step forward, as one run the wheel's end commits.
             if wheel_ended {
+                wheel_moved = false;
                 // Only a wheel run's commit of a family splits the replay. A host row and an arrow's stop stay
                 // pending in this pass's one move, from the same start, for a later input to replace.
                 if matches!(last, Some((_, None))) || (last.is_some() && !is_family(&last)) {
@@ -1684,9 +1809,16 @@ impl<'a> FontPicker<'a> {
                     return true;
                 }
             } else if let Some((phase, along)) = wheel_along {
+                if phase == WheelPhase::Start {
+                    wheel_moved = false;
+                }
                 let stop = Self::wheel_stop(&stops, current, along);
                 // A tick that cannot move leaves a pending arrow stop as it is.
                 let moved = stop != current;
+                if moved && !cx.in_wheel_run() && !wheel_moved {
+                    cx.memory::<Typing>().step_stay = stay;
+                    wheel_moved = true;
+                }
                 current = stop;
                 if let Some(at) = stop
                     && (moved || !matches!(last, Some((_, None))))
@@ -1738,45 +1870,64 @@ impl<'a> FontPicker<'a> {
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 #[non_exhaustive]
 pub struct FontPickerStyle {
+    /// The field's surface: fill, border and corners.
     #[style(surface)]
-    surface: SurfaceLook,
+    pub surface: SurfaceLook,
+    /// The padding, the least size, the width the field takes where the room allows, and the gap between the name and the
+    /// glyphs beside it.
     #[style(metrics)]
-    metrics: Metrics,
-    /// The field look the adornments are placed by; `surface` and `metrics` are its own.
+    pub metrics: Metrics,
+    /// The field look the adornments are sized by.
+    #[style(closed = "an app changes `FieldStyle`, which it follows, or `surface` and `metrics` here")]
     field: FieldStyle,
     /// The ink of the missing-font warning icon (`status.warn.solid`, darkened or lightened to 3:1 on the field where it is paler), dimmed to `text.disabled` while disabled.
-    warning: Stateful<StyleColor>,
+    pub warning: Stateful<StyleColor>,
     /// The list's sample height, its em and the family row height at each preview size, in the order of
     /// [`FontPreviewSize`], none first: in steps of a plain list row ([`LIST_SAMPLES`]), which is at least the caption
     /// line that a sample's "Unavailable" note takes.
-    pub(crate) samples: [Sample; 6],
-    /// The width of the list's name column: [`NAME_SAMPLE`] in a row's text, the names the field holds, with the
+    #[style(closed = "they are steps of the height of a plain list row; an `Adjust` of `ListRowStyle` changes both")]
+    samples: [Sample; 6],
+    /// The width of the list's name column: the widest family names in common use, in a row's text, with the
     /// disclosure, the check and the format badge around it.
-    pub(crate) name_column: f32,
+    pub name_column: f32,
     /// The least the name column narrows to in a small window: `size.length.short` in place of the name.
-    pub(crate) least_name_column: f32,
+    pub least_name_column: f32,
     /// The width of the list's star column: a toggle cell, a control and the inline gap.
-    pub(crate) star_column: f32,
+    #[style(closed = "the list gives a toggle column this width from the same tokens; a `TokenAdjust` changes both")]
+    star_column: f32,
     /// The line the filter area keeps for what only an active filter shows, the toolbar's summary or the chip of Show
-    /// Similar Fonts: a control's height, which holds a line of text in every face and size.
-    pub(crate) kept_line: f32,
+    /// Similar Fonts with its button: a control's height, which holds a line of text in every face and size.
+    #[style(closed = "it is the height of a control and of the button in the line; an `Adjust` of `IconButtonStyle` changes both")]
+    kept_line: f32,
     /// The gap between the menu's stacked rows: `space.gap.row`.
-    pub(crate) row_gap: f32,
+    #[style(closed = "the menu's stack spaces its rows by the same token; a `TokenAdjust` changes both")]
+    row_gap: f32,
     /// Padding surrounding a remembered dropdown's content.
-    pub(crate) popup_pad: f32,
+    #[style(closed = "the popup pads its content by the same token; a `TokenAdjust` changes both")]
+    popup_pad: f32,
     /// The categorical colors (`data.series.*`) a [`FamilySet::series`] swatch shows.
-    pub(crate) series: [Srgba; 8],
+    pub series: [Srgba; 8],
 }
 
 /// The sample of a family row at one preview size: how high its band is, its em, and how high the row holding it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sample {
+    /// The height of the sample's band, in points, 0 where no sample shows.
     pub(crate) side: f32,
+    /// The size of the sample's text, in points.
     pub(crate) points: f32,
+    /// The height of the row that holds the sample, in points.
     pub(crate) row: f32,
 }
 
 impl FontPickerStyle {
+    /// The field look that places the adornments in this style's own padding and gap.
+    fn adorned(&self) -> FieldStyle {
+        let mut field = self.field.clone();
+        field.metrics = self.metrics;
+        field
+    }
+
     /// The sample at the preview size `preview`.
     pub(crate) fn sample(&self, preview: FontPreviewSize) -> Sample {
         let at = match preview {
@@ -1812,6 +1963,8 @@ impl Component for FontPicker<'_> {
         } else {
             field
         };
+        // As on the other fields, an app's changes run on the field at its final width.
+        let field = cx.adjusted_style(field);
         // The solid warning ink, pushed to the non-text minimum on the field: light themes' solids are paler than 3:1.
         let well = craft_theme::Rgba::from(cx.surface(SurfaceKind::Well).fill);
         let warn = cx.color(craft_theme::ensure_contrast(cx.tokens.color.status.warn.solid, well, craft_theme::non_text_contrast_min(cx.contrast())));
@@ -1834,7 +1987,7 @@ impl Component for FontPicker<'_> {
         let least_name_column = around + cx.tokens.size.length.short;
         let star_column = control.height + control.gap;
         FontPickerStyle {
-            surface: cx.field(),
+            surface: field.surface.clone(),
             metrics: field.metrics(),
             field,
             warning,
@@ -1842,7 +1995,7 @@ impl Component for FontPicker<'_> {
             name_column,
             least_name_column,
             star_column,
-            kept_line: control.height,
+            kept_line: control.height.max(IconButtonStyle::grown_side(cx)),
             row_gap: cx.tokens.space.gap.row,
             popup_pad: cx.tokens.space.pad.control,
             series: cx.tokens.color.data.series.map(Srgba::from),
@@ -1867,27 +2020,30 @@ impl Component for FontPicker<'_> {
         // box at theirs: only its adornments count, and it shows the start of the name in the room it is given, so a
         // row keeps its label beside it and a property row keeps it in its value column.
         let least = cx.proposal == craft_behavior::Proposal::Min;
+        let look = FieldStyle::sample_text(&cx.style.field.text);
+        let look = look.as_written();
         let widest = if compact || self.width_chars.is_some() {
-            let height = cx.field_text(&TextRun::new(if current.is_empty() { " " } else { current })).y;
+            let height = cx.field_text(&TextRun::new(if current.is_empty() { " " } else { current }).look(&look)).y;
             Vec2::new(cx.tokens.size.length.short, height)
         } else {
-            let widest = [NAME_SAMPLE, current].into_iter().map(|text| cx.field_text(&TextRun::new(text))).fold(Vec2::ZERO, Vec2::max);
+            let widest = [NAME_SAMPLE, current].into_iter().map(|text| cx.field_text(&TextRun::new(text).look(&look))).fold(Vec2::ZERO, Vec2::max);
             if least { Vec2::new(0.0, widest.y) } else { widest }
         };
         let name = cx.words::<FontPickerWords>().list.clone();
         let has_note = self.missing_face(current).is_some();
-        let reserved = reserve(&cx.style.field, &[], &Self::trailing(name, has_note, cx.env.get()));
+        let (field, trailing) = (cx.style.adorned(), Self::trailing(name, has_note, cx.env.get()));
+        let reserved = reserve(&field, &[], &trailing);
         let text_width = if self.width_chars.is_some() {
             // The held width includes the adornments and padding that the layout adds.
             // Keep at least one glyph of text, even if the request is very narrow.
-            let width = cx.style.field.metrics().ideal_width;
-            let padding = cx.style.field.metrics().padding;
-            let glyph = cx.field_text(&TextRun::new("0")).x;
+            let width = cx.style.metrics.ideal_width;
+            let padding = cx.style.metrics.padding;
+            let glyph = cx.field_text(&TextRun::new("0").look(&look)).x;
             widest.x.min((width - padding.start - padding.end - reserved).max(glyph))
         } else {
             widest.x
         };
-        Vec2::new(text_width + reserved, widest.y)
+        Vec2::new(text_width + reserved, widest.y.max(adorned_height(&field, &[], &trailing)))
     }
 
     fn parts(&mut self, _: Rect, cx: &mut PartsCx<'_, Self>) {
@@ -1895,7 +2051,7 @@ impl Component for FontPicker<'_> {
         let family = cx.value().cloned().unwrap_or_default();
         let note = self.missing_note(&family, &cx.words::<MissingFontsWords>());
         let trailing = Self::trailing(name, note.is_some(), cx.env.get());
-        let placed = place(cx.content_rect, &cx.style.field, &[], &trailing, cx.flow.is_rtl());
+        let placed = place(cx.content_rect, &cx.style.adorned(), &[], &trailing, cx.flow.is_rtl());
         if let (Some(note), Some(at)) = (note, placed.trailing.first()) {
             cx.part(WARNING, *at).tooltip(note);
         }
@@ -1906,7 +2062,7 @@ impl Component for FontPicker<'_> {
                 .pointer_only("Alt+Down opens the list")
                 .toggles(POPUP);
         }
-        let mut options = TextOptions::new();
+        let mut options = TextOptions::new().set_in(&cx.style.field.text);
         options.select_on_focus = true;
         // A selection of several families shows an empty field, as the reference applications do.
         options.mixed = cx.value().is_none();
@@ -1961,9 +2117,15 @@ impl Component for FontPicker<'_> {
         if !self.catalog.is_ready() {
             return;
         }
-        let focused = cx.is_focused();
-        let was_focused = std::mem::replace(&mut cx.memory::<Typing>().focused, focused);
-        if was_focused && !focused && !cx.memory::<Typing>().steps_ready {
+        self.follow_step_run(cx);
+        let (focused, hovered) = (cx.is_focused(), cx.response.contains_pointer());
+        let typing = cx.memory::<Typing>();
+        let was_focused = std::mem::replace(&mut typing.focused, focused);
+        if was_focused != focused || !(focused || hovered) {
+            typing.stay = typing.stay.wrapping_add(1);
+        }
+        let stay = typing.stay;
+        if was_focused && !focused && !typing.steps_ready {
             drop_steps(cx, self.current_host.as_ref());
         }
         let list = cx.popup(POPUP);
@@ -2093,7 +2255,7 @@ impl Component for FontPicker<'_> {
             watch_gesture(cx, origin);
             return;
         }
-        queue_input(&mut inputs, ClosedInput { moves, wheel_along, wheel_ended, replay_alone: false });
+        queue_input(&mut inputs, ClosedInput { moves, wheel_along, wheel_ended, replay_alone: false, stay });
         let settings = self.read_settings(cx);
         let filters = self.read_filters(cx).unwrap_or_default();
         let Some(all) = self.stops(cx, settings.as_ref(), &filters) else {
@@ -2128,7 +2290,7 @@ impl Component for FontPicker<'_> {
         let family = cx.value().cloned().unwrap_or_default();
         let missing = self.missing_face(&family).is_some();
         let trailing = Self::trailing(name.clone(), missing, cx.env.get());
-        let placed = place(cx.content_rect, &cx.style.field, &[], &trailing, cx.flow.is_rtl());
+        let placed = place(cx.content_rect, &cx.style.adorned(), &[], &trailing, cx.flow.is_rtl());
         if let (true, Some(at)) = (missing, placed.trailing.first()) {
             let color = cx.resolve(&cx.style.warning);
             ui.draw().icon(*at, &IconSpec::svg(IconId::new(WARNING_ICON)).color(color));
@@ -2138,22 +2300,33 @@ impl Component for FontPicker<'_> {
 
     fn finish(mut self, mut cx: Cx<'_, Self>) -> FontPickerOutput {
         let edit = cx.edit_response();
-        let committed = edit.events.iter().rev().find_map(|event| match event {
-            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => Some(after.clone()),
-            _ => None,
-        });
+        let event = edit.events.iter().rev().find(|event| matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. }));
         let host_picked = self.host_picked.take();
+        let (from, committed) = match event {
+            Some(EditEvent::Commit { before, after, .. } | EditEvent::Set { before, after, .. }) => (before.same().cloned(), Some(after.clone())),
+            // A host row writes no family, so the field still holds the one that a step onto the row left.
+            _ => (host_picked.as_ref().and(cx.value()).cloned(), None),
+        };
         // A host row is no family: it writes no binding and is not a recent family.
         let picked = if host_picked.is_some() { None } else { committed.or(self.picked.take()) };
-        if let Some(family) = &picked
-            && let Some(mut settings) = self.read_settings(&mut cx)
-        {
-            settings.note_recent(family);
-            self.write_settings(&mut cx, settings, "Recent font");
+        let picked_by = if picked.is_none() && host_picked.is_none() {
+            None
+        } else if self.picked_by.is_some() {
+            self.picked_by
+        } else if cx.text(&text_key()).is_some_and(|text| text.committed.is_some()) {
+            Some(FontPick::Typed)
+        } else if matches!(event, Some(EditEvent::Commit { .. })) {
+            Some(FontPick::Step)
+        } else {
+            None
+        };
+        if picked.is_some() || host_picked.is_some() {
+            self.note_pick(&mut cx, picked.as_ref(), picked_by, from.as_ref());
         }
         FontPickerOutput {
             edit,
             picked,
+            picked_by,
             preview: self.preview,
             preview_style: self.preview_style,
             picked_style: self.picked_style,
